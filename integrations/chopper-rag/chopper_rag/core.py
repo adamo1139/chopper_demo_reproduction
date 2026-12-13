@@ -119,6 +119,30 @@ def snap_chops(chops, passages, mode="word"):
     return out
 
 
+def widen_chops(chops, passages, n=1):
+    """add ``n`` whole sentences before and after every chop (same passage), so a kept sentence keeps what its pronouns,
+    conditions or negation point to ("This method is not recommended" + the sentence naming the method); merge overlaps"""
+    if n <= 0 or not chops:
+        return chops
+    sents, out = {}, []
+    for c in chops:
+        t = passages[c.passage_index]; ss = sents.setdefault(c.passage_index, _sentences(t))
+        if not ss:
+            out.append(c); continue
+        i = max([k for k, (x, y) in enumerate(ss) if x <= c.start] + [0])
+        j = min([k for k, (x, y) in enumerate(ss) if y >= c.end] + [len(ss) - 1])
+        a, b = min(c.start, ss[max(0, i - n)][0]), max(c.end, ss[min(len(ss) - 1, j + n)][1])
+        while a < b and t[a].isspace():
+            a += 1
+        while b > a and t[b - 1].isspace():
+            b -= 1
+        if out and out[-1].passage_index == c.passage_index and a <= out[-1].end:
+            p = out[-1]; p.start = min(p.start, a); p.end = max(p.end, b); p.text = t[p.start:p.end]
+            continue
+        out.append(Chop(c.passage_index, a, b, t[a:b], c.score))
+    return out
+
+
 # ------------------------------------------------------------------ decoding (identical to the reference operator)
 def _runs(m):
     d = np.diff(np.concatenate([[0], m.astype(np.int8), [0]]))
@@ -161,7 +185,7 @@ class Chopper:
     """Load with :meth:`from_pretrained`; call :meth:`chop` (list of :class:`Chop`) or :meth:`run` (+ decision)."""
 
     def __init__(self, tokenizer, encoder, heads, device, threshold=0.5, merge_gap=5, min_run=4, max_length=MAX_LEN,
-                 snap="sentence", window_chars=WINDOW_CHARS):
+                 snap="sentence", window_chars=WINDOW_CHARS, context_sentences=0):
         self.tokenizer, self.encoder, self.device = tokenizer, encoder, device
         self.heads = {k: v.to(device).float() for k, v in heads.items()}
         self.threshold, self.merge_gap, self.min_run, self.max_length = threshold, merge_gap, min_run, max_length
@@ -169,6 +193,9 @@ class Chopper:
         if snap not in SNAPS:
             raise ValueError(f"snap must be one of {SNAPS}, got {snap!r}")
         self.snap = snap
+        # since 0.1.12: also keep this many neighbouring sentences on each side of every chop (0 = off), for sentences that
+        # only make sense with the one before/after them (pronouns, conditions, negation). Applied after ``snap``.
+        self.context_sentences = int(context_sentences)
         # ranking of long passages (since 0.1.10): a passage longer than window_chars is cut into windows of that size (stride
         # half a window), every window is scored, and each passage's best window is then scored together with the other
         # candidates in ONE read, so the relevances stay comparable (AlloprofReranking NDCG@10 0.571 -> 0.737; the MTEB
@@ -178,13 +205,14 @@ class Chopper:
     @classmethod
     def from_pretrained(cls, repo: str = DEFAULT_REPO, variant: str = "base", device: str = "auto",
                         threshold: float | None = None, dtype: torch.dtype | None = None, snap: str = "sentence",
-                        window_chars: int | None = WINDOW_CHARS) -> "Chopper":
+                        window_chars: int | None = WINDOW_CHARS, context_sentences: int = 0) -> "Chopper":
         """repo: HF repo id or a local directory containing ``mmbert-base/`` / ``mmbert-small/``.
         variant: "base" (0.31B, recommended) or "small" (0.14B); for Polish documents "base-pl" (since 0.1.9 the 0.15B chopper on OPI
         PIB's pl-ModernBERT-base, best Polish answers, Polish-only tokenizer), "mmbert-base-pl" (0.31B, the previous Polish default:
         better for mixed-language text) or "small-pl" (0.14B). threshold: p(KEEP) cut-off (default from
         chopper_config.json). dtype: default bfloat16 on CUDA, float32 on CPU. snap: "sentence" (default), "word" or "none".
-        window_chars: passages longer than this are ranked by their best window (default 900; None = whole passages)."""
+        window_chars: passages longer than this are ranked by their best window (default 900; None = whole passages).
+        context_sentences: also keep this many neighbouring sentences on each side of every chop (default 0 = off)."""
         from safetensors.torch import load_file
         from transformers import AutoModel, AutoTokenizer
         if variant not in VARIANTS:
@@ -211,7 +239,7 @@ class Chopper:
         dec = json.load(open(f"{d}/chopper_config.json")).get("decode", {})
         thr = dec.get("pred_thr", 0.5) if threshold is None else threshold
         return cls(tok, enc, heads, device, threshold=thr, merge_gap=dec.get("merge_gap", 5),
-                   min_run=dec.get("min_run", 4), snap=snap, window_chars=window_chars)
+                   min_run=dec.get("min_run", 4), snap=snap, window_chars=window_chars, context_sentences=context_sentences)
 
     # -------------------------------------------------------------- public API
     def chop(self, question: str, passages: list[str]) -> list[Chop]:
@@ -231,8 +259,8 @@ class Chopper:
         if n == 0:                                                     # no passages: nothing to keep, search
             p_ans = self._forward(head, [], passages, rel)[1]; n = 1
         chops.sort(key=lambda c: (c.passage_index, c.start))
-        chops = snap_chops(chops, passages, self.snap)
-        scores = [round(x, 4) for x in rel]
+        chops = widen_chops(snap_chops(chops, passages, self.snap), passages, self.context_sentences)
+        scores = list(rel)                                             # unrounded: round(x, 4) tied confident models at 0.0
         best = self._best_window_scores(head, passages)
         if best is not None:
             scores = best
@@ -288,11 +316,11 @@ class Chopper:
         return [text[i:i + w] for i in range(0, len(text) - step, step)]
 
     def _rel(self, head, texts):
-        """relevance of each text (rounded as in ChopResult.passage_scores), from as few reads as fit"""
+        """relevance of each text (as in ChopResult.passage_scores, unrounded), from as few reads as fit"""
         rel = [0.0] * len(texts)
         for group in self._groups(head, self._segments(head, texts)):
             self._forward(head, group, texts, rel)
-        return [round(x, 4) for x in rel]
+        return list(rel)
 
     def _best_window_scores(self, head, passages):
         """best-window relevances, or None when no passage is longer than window_chars (or there is nothing to compare)"""

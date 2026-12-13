@@ -181,3 +181,25 @@ def test_tournament_rerank(chopper):
     assert r[9][1] >= 2 > r[10][1] >= 1 > r[35][1]                     # 10 re-read, then 25 survivors, then the rest
     plain = chopper.rerank(QUESTION, passages, tournament=None)
     assert plain[0][0] == 30 and all(s <= 1 for _, s in plain)
+
+
+def test_widen_chops():
+    from chopper_rag.core import widen_chops
+    t = "First we tried method A. It failed twice. This method is not recommended. Use B instead. B is cheap."
+    i = t.index("This method"); c = Chop(0, i, i + len("This method is not recommended."), "This method is not recommended.")
+    assert widen_chops([c], [t], 0)[0].text == c.text
+    w = widen_chops([copy.copy(c)], [t], 1)
+    assert len(w) == 1 and w[0].text == "It failed twice. This method is not recommended. Use B instead."
+    w2 = widen_chops([copy.copy(c)], [t], 5)
+    assert w2[0].text == t                                          # clipped at the passage ends
+    a = Chop(0, 0, len("First we tried method A."), "First we tried method A.")
+    m = widen_chops([a, copy.copy(c)], [t], 1)                      # neighbours overlap -> one chop
+    assert len(m) == 1 and m[0].start == 0 and t[m[0].start:m[0].end] == m[0].text
+
+
+def test_context_sentences_option(chopper):
+    ch = copy.copy(chopper); ch.context_sentences = 1
+    r = ch.run(QUESTION, PASSAGES)
+    _exact(r.chops, PASSAGES)
+    k = [c for c in r.chops if c.passage_index == 1 and "1889" in c.text]
+    assert k and "Champ de Mars" in k[0].text and "330 metres" in k[0].text

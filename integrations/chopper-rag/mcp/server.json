@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://github.com/wiiiktor/chopper_demo",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "chopper-rag",
-      "version": "0.1.11",
+      "version": "0.1.12",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -45,6 +45,13 @@
           "isRequired": false,
           "format": "string",
           "default": "sentence"
+        },
+        {
+          "name": "CHOPPER_CONTEXT_SENTENCES",
+          "description": "Neighbouring sentences kept on each side of every chop (default 0); helps when a kept sentence depends on the one before or after it",
+          "isRequired": false,
+          "format": "number",
+          "default": "0"
         }
       ]
     }

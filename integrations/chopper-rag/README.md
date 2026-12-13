@@ -159,7 +159,7 @@ Claude Desktop (`claude_desktop_config.json`):
 {"mcpServers": {"chopper": {"command": "chopper-mcp", "env": {"CHOPPER_VARIANT": "base", "CHOPPER_DEVICE": "auto"}}}}
 ```
 
-Settings: `CHOPPER_VARIANT` (base, small, base-pl, mmbert-base-pl, small-pl), `CHOPPER_DEVICE` (auto, cpu, cuda), `CHOPPER_SNAP` (word, sentence, none), `CHOPPER_REPO`,
+Settings: `CHOPPER_VARIANT` (base, small, base-pl, mmbert-base-pl, small-pl), `CHOPPER_DEVICE` (auto, cpu, cuda), `CHOPPER_SNAP` (word, sentence, none), `CHOPPER_CONTEXT_SENTENCES` (default 0), `CHOPPER_REPO`,
 `CHOPPER_ALLOWED_DIRS` (directories `chop_files` may read, default: your home directory). A GPU is recommended; on a CPU
 it works but is slow (about 10 s for 16 passages of 1,000 characters with `small`, 20 s with `base`). The model is
 downloaded on the first call.
@@ -178,6 +178,18 @@ ch = Chopper.from_pretrained(snap="word")          # or "none"; or later: ch.sna
 ```
 
 In LangChain / LlamaIndex / Haystack pass such a `Chopper` as `chopper=`; in the MCP server set `CHOPPER_SNAP`.
+
+## Neighbouring sentences (`context_sentences`, since 0.1.12)
+
+A kept sentence sometimes only makes sense with its neighbour: "This method is not recommended" needs the sentence that
+names the method. `context_sentences=1` adds one whole sentence before and after every chop (same passage; chops that
+then touch are merged), so references, conditions and negation survive without sending the whole passage. Default 0.
+
+```python
+ch = Chopper.from_pretrained(context_sentences=1)   # or later: ch.context_sentences = 2
+```
+
+In LangChain / LlamaIndex / Haystack pass such a `Chopper` as `chopper=`; in the MCP server set `CHOPPER_CONTEXT_SENTENCES`.
 
 ## Output metadata (all three frameworks)
 

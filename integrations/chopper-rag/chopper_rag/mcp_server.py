@@ -7,6 +7,7 @@ Settings (environment variables):
     CHOPPER_VARIANT       base (default) | small | base-pl (Polish: pl-ModernBERT) | mmbert-base-pl | small-pl
     CHOPPER_DEVICE        auto (default) | cpu | cuda
     CHOPPER_SNAP          sentence (default: whole sentences) | word (never cut inside a word) | none (raw)
+    CHOPPER_CONTEXT_SENTENCES  neighbouring sentences kept on each side of every chop (default 0)
     CHOPPER_REPO          Hugging Face repo or local directory (default wiiiktor/chopper_mmbert)
     CHOPPER_ALLOWED_DIRS  directories chop_files may read, separated by os.pathsep (default: the home directory)
 
@@ -52,7 +53,8 @@ def _chopper() -> Chopper:
     with _lock:
         if _model is None:
             kw = {"variant": os.environ.get("CHOPPER_VARIANT", "base"), "device": os.environ.get("CHOPPER_DEVICE", "auto"),
-                  "snap": os.environ.get("CHOPPER_SNAP", "sentence")}
+                  "snap": os.environ.get("CHOPPER_SNAP", "sentence"),
+                  "context_sentences": int(os.environ.get("CHOPPER_CONTEXT_SENTENCES", "0"))}
             if os.environ.get("CHOPPER_REPO"):
                 kw["repo"] = os.environ["CHOPPER_REPO"]
             print(f"chopper-mcp: loading {kw}", file=sys.stderr)
