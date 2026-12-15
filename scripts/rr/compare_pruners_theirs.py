@@ -157,6 +157,7 @@ def prune():
 
 TAG = os.environ.get("PT_GEN_TAG", "")                 # "" = Qwen3-14B-AWQ (ans_<m>), "aya_" = aya-expanse-8b (ans_aya_<m>)
 METHODS = ["full", "closed", "chopper", "chopper+t", "chopper_sent", "chopper+t_sent", "xprov@0.1", "xprov@0.3", "xprov@0.7", "provence", "llml2"]
+METHODS += [m for m in os.environ.get("EXTRA_METHODS", "").split(",") if m]   # 2026-12-15: e.g. chopperpl_sent (Polish chopper, Polish sets only)
 
 
 def build_user(r, docs):

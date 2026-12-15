@@ -10,7 +10,7 @@ R = {r["row"]: r for r in json.load(open(f"{HD}/rows.json"))}
 INS = ("Answer the question using ONLY the notes. Reply with just the answer (a name, date, number or short phrase). "
        "If the notes do not contain enough to answer, reply exactly: not in notes.\n\n")
 from vllm import LLM, SamplingParams
-llm = LLM(model="Qwen/Qwen3-14B-AWQ", max_model_len=8192, gpu_memory_utilization=float(os.environ.get("GPU_UTIL", "0.45")), seed=0)
+llm = LLM(model="Qwen/Qwen3-14B-AWQ", max_model_len=int(os.environ.get("MAXLEN", "8192")), gpu_memory_utilization=float(os.environ.get("GPU_UTIL", "0.45")), seed=0)
 sp = SamplingParams(temperature=0, max_tokens=2048 if THINK else 64)
 jobs = [(arm, s) for arm in ARMS for s in map(json.loads, open(f"{HD}/st_{arm}.jsonl"))]
 t0 = time.time()

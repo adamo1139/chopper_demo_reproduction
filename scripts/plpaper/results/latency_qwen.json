@@ -1,0 +1,28 @@
+{
+ "raw": {
+  "n_single": 200,
+  "prompt_tokens_mean": 6545.235,
+  "output_tokens_mean": 11.735,
+  "ttft_mean_s": 2.9405885512242094,
+  "ttft_median_s": 2.922386858612299,
+  "latency_mean_s": 3.0767015162669122,
+  "latency_median_s": 3.036658749449998,
+  "batch_all_s": 1459.7196418857202,
+  "batch_n": 856,
+  "batch_q_per_s": 0.586413976655262,
+  "batch_prompt_tokens_total": 3300971
+ },
+ "plmb5": {
+  "n_single": 200,
+  "prompt_tokens_mean": 164.685,
+  "output_tokens_mean": 10.69,
+  "ttft_mean_s": 0.0911359813879244,
+  "ttft_median_s": 0.08597190002910793,
+  "latency_mean_s": 0.1967387817427516,
+  "latency_median_s": 0.14803854236379266,
+  "batch_all_s": 86.95591150922701,
+  "batch_n": 856,
+  "batch_q_per_s": 9.844069082171242,
+  "batch_prompt_tokens_total": 205343
+ }
+}
