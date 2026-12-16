@@ -103,7 +103,25 @@ def main():
         "--wandb", action="store_true", help="Track each stage on rank zero"
     )
     parser.add_argument("--root", type=Path, default=ROOT / "ddp_runs")
+    tests.add_argument(
+        "--benchmark",
+        type=int,
+        metavar="UPDATES",
+        help="Time stage one without saving or evaluating, after five warmup updates",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Reduce only active vocabulary rows and limit activation recomputation",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable ModernBERT compiled embeddings and MLPs",
+    )
     args = parser.parse_args()
+    if args.benchmark is not None and (args.benchmark < 1 or args.wandb):
+        parser.error("Use a positive benchmark length without --wandb")
     if args.resume_test:
         args.smoke = True
     import torch
@@ -112,9 +130,28 @@ def main():
     if torch.cuda.device_count() != 4 or not torch.cuda.is_bf16_supported():
         parser.error("Expose exactly four BF16 CUDA GPUs using CUDA_VISIBLE_DEVICES")
     root = args.root.resolve()
-    run = root / (args.variant + ("-smoke" if args.smoke else ""))
-    if args.resume_test:
-        run = root / (args.variant + "-resume-test")
+    suffix = "-resume-test" if args.resume_test else "-smoke" if args.smoke else ""
+    if args.benchmark:
+        suffix = "-bench" if args.fast else "-bench-base"
+    run = root / (
+        args.variant
+        + suffix
+        + ("-fast" if args.fast else "")
+        + ("-compiled" if args.compile else "")
+    )
+    # Subprocesses read these before importing Torch.
+    if args.compile:
+        for name in ("TORCH_COMPILE_DISABLE", "TORCHDYNAMO_DISABLE"):
+            os.environ.pop(name, None)
+        os.environ.update(
+            PYTHONFAULTHANDLER="1",
+            TORCHINDUCTOR_COMPILE_THREADS="1",
+            TORCHINDUCTOR_CACHE_DIR=str(root / "inductor"),
+            TRITON_CACHE_DIR=str(root / "triton"),
+        )
+    else:
+        os.environ["TORCH_COMPILE_DISABLE"] = "1"
+        os.environ["TORCHDYNAMO_DISABLE"] = "1"
     manifest = run / "run.json"
     if args.variant == "original":
         repo, revision = "wiiiktor/chopper_demo", DATA_REV
@@ -161,6 +198,10 @@ def main():
         torch=torch.__version__,
         smoke=args.smoke,
     )
+    if args.compile:
+        config["compile"] = True
+    if args.fast:
+        config["fast"] = True
     if manifest.exists() and json.loads(manifest.read_text()) != config:
         raise RuntimeError("Run settings changed. Choose a fresh --root.")
     if not manifest.exists():
@@ -177,6 +218,13 @@ def main():
             print("Already completed", folder)
             continue
         cmd = command(stage, flat, base, run, args.smoke)
+        if args.compile:
+            cmd.append("--compile")
+        if args.fast:
+            cmd.append("--fast")
+        if args.benchmark:
+            subprocess.run([*cmd, "--benchmark", str(args.benchmark)], check=True)
+            return
         cmd.extend(["--resume-every", "1" if args.resume_test else "2000"])
         if args.wandb:
             cmd.append("--wandb")

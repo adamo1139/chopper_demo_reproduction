@@ -18,6 +18,7 @@ from datetime import timedelta
 from ddp_rows import batches
 from pathlib import Path
 import ddp_state
+import ddp_fast
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModel
@@ -51,10 +52,13 @@ ap.add_argument("--pred-thr", type=float, default=0.5, help="KEEP threshold for 
 ap.add_argument("--wandb", action="store_true")
 ap.add_argument("--resume-every", type=int, default=0, help="DDP optimizer updates per rolling save")
 ap.add_argument("--stop-after-save", action="store_true", help=argparse.SUPPRESS)
+ap.add_argument("--compile", action="store_true")
+ap.add_argument("--fast", action="store_true")
+ap.add_argument("--benchmark", type=int, default=0)
 A = ap.parse_args()
 world = int(os.environ.get("WORLD_SIZE", "1"))
 rank = int(os.environ.get("RANK", "0"))
-if (A.resume_every or A.wandb) and world != 4:
+if (A.resume_every or A.wandb or A.fast or A.benchmark) and world != 4:
     ap.error("Rolling saves and tracking require the four-GPU launcher")
 if world > 1:
     if world != 4 or A.accum != 1 or A.eval_only or A.recycle or A.eval_every % world:
@@ -94,13 +98,14 @@ def encode(c, lab):
         a_, b_ = p0[k] + c0 - lead[k], p0[k] + c1 - lead[k]
         keepc[max(a_, 0):max(b_, 0)] = True
     e = tk(s, return_offsets_mapping=True, truncation=True, max_length=A.max_len)
-    y = [float(keepc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
+    y = ddp_fast.token_flags(keepc, e["offset_mapping"]) if A.fast else [float(keepc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
     hopc = np.zeros(len(s) + 1, dtype=bool)
     for k, c0, c1 in lab["spans"]:
         if c["passages"][k].get("group", -1) >= 1:
             hopc[max(p0[k] + c0 - lead[k], 0):max(p0[k] + c1 - lead[k], 0)] = True
-    h = [float(hopc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
+    h = ddp_fast.token_flags(hopc, e["offset_mapping"]) if A.fast else [float(hopc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
     dec = 1 if c["allin"] == 1.0 else 0                   # 1 = ANSWER, 0 = SEARCH
+    if A.fast: return s, e, y, dec, h
     return s, e, torch.tensor(y), dec, torch.tensor(h)
 
 
@@ -169,6 +174,9 @@ class Chopper(nn.Module):
 _cfg = __import__("transformers").AutoConfig.from_pretrained(A.base)
 WIN = (_cfg.max_position_embeddings - 2) if _cfg.max_position_embeddings <= 1024 else 0
 M = Chopper().to(dev)
+if world > 1 and _cfg.model_type == "modernbert":
+    M.enc.config.reference_compile = A.compile
+    log(f"ModernBERT compile={A.compile}, fast={A.fast}")
 M.enc.gradient_checkpointing_enable() if hasattr(M.enc, "gradient_checkpointing_enable") else None
 opt = torch.optim.AdamW([{"params": M.enc.parameters(), "lr": A.lr},
                          {"params": list(M.keep.parameters()) + list(M.dec.parameters()) + list(M.rec.parameters()), "lr": A.head_lr}], weight_decay=0.0)
@@ -284,12 +292,19 @@ if A.init and not resuming:
 model = M
 if world > 1:
     M.rec.requires_grad_(False)  # unused without recycling
-    model = torch.nn.parallel.DistributedDataParallel(M, device_ids=[local], broadcast_buffers=False)
+    if A.fast:
+        embedding = ddp_fast.separate_embeddings(M)
+    model = torch.nn.parallel.DistributedDataParallel(M, device_ids=[local], broadcast_buffers=False,
+                                                     gradient_as_bucket_view=A.fast)
+    if A.fast and "enc.embeddings.tok_embeddings.weight" not in model.parameters_to_ignore:
+        raise RuntimeError("Embedding exclusion unsupported by this DDP build")
     torch.manual_seed(A.seed + rank)
     log(f"DDP ranks={world}, microbatch=1, accumulation=1, global batch={world}")
 hist = []; t0 = time.time(); win = []
 M.train(); opt.zero_grad(set_to_none=True)
 total = len(TR); batch = world * A.accum; upd = math.ceil(total / batch)
+if A.benchmark and (A.benchmark + 5) * batch >= total:
+    ap.error("Benchmark exceeds the available training rows")
 start = 0
 signature = ddp_state.signature(A, TR) if A.resume_every else None
 tracker = None
@@ -307,12 +322,27 @@ for index, active, step in batches(total, world, rank, start):
     metrics = {}
     c, lab = TR[index]
     u = (step - 1) // batch
+    if A.benchmark and u == 5:
+        torch.cuda.synchronize()
+        dist.barrier(device_ids=[local])
+        bench_start = time.perf_counter()
+        torch.cuda.reset_peak_memory_stats()
     f = min(1.0, (u + 1) / 50) * ((0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u / upd))) if A.lr_shape == "cosine"
                                   else min(1.0, max(0.05, (upd - u) / max(1, A.anneal * upd))))
     opt.param_groups[0]["lr"] = A.lr * f; opt.param_groups[1]["lr"] = A.head_lr * f
     s, e, y, dec, hw = encode(c, lab); y = y.to(dev); hw = 1 + (A.hop_w - 1) * hw.to(dev)
+    ids = torch.tensor([e["input_ids"]], device=dev)
+    if A.fast:
+        # Keep the low-memory path for long sequences on 24 GiB cards.
+        checkpoint = ids.numel() > 4096
+        if M.enc.is_gradient_checkpointing != checkpoint:
+            if checkpoint:
+                M.enc.gradient_checkpointing_enable()
+            else:
+                M.enc.gradient_checkpointing_disable()
+        shared = ddp_fast.shared_ids(ids, A.max_len, world)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        kl, dl, k1 = model(torch.tensor([e["input_ids"]], device=dev), both=True)
+        kl, dl, k1 = model(ids, both=True)
     kl, dl = kl.float(), dl.float()
 
     def keep_loss(kx):
@@ -323,6 +353,11 @@ for index, active, step in batches(total, world, rank, start):
     # DDP averages across all four ranks, including a short final batch.
     loss = (lk + ld) / A.accum
     (loss if active else loss * 0).backward()
+    if A.fast:
+        verify = bool(A.benchmark or A.smoke) and u == 0
+        ddp_fast.reduce_rows(embedding.grad, shared, world, verify=verify)
+        if verify:
+            log(f"Embedding reduction check passed, {shared.numel()} of {embedding.size(0)} rows")
     with torch.no_grad():                              # train-window KEEP quality at p>0.5 (chart: does it flatten?)
         q_ = kl.detach() > 0; t_ = y > 0
         tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
@@ -348,6 +383,18 @@ for index, active, step in batches(total, world, rank, start):
                        "lr/encoder": A.lr * f, "lr/head": A.head_lr * f,
                        "train/rows_per_second": (step - start) / (time.time() - t0),
                        "gpu/rank0_peak_gib": torch.cuda.max_memory_allocated() / 2**30}
+    if A.benchmark:
+        if u + 1 == A.benchmark + 5:
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter() - bench_start
+            summary = torch.tensor([elapsed, torch.cuda.max_memory_allocated() / 2**30], device=dev)
+            dist.all_reduce(summary, op=dist.ReduceOp.MAX)
+            elapsed, peak = summary.tolist()
+            log(f"BENCH fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
+                f"{batch*A.benchmark/elapsed:.2f} rows/s peak={peak:.2f} GiB")
+            dist.destroy_process_group()
+            raise SystemExit
+        continue
     evaluate_now = step % A.eval_every == 0 or step == total
     if evaluate_now and rank == 0:
         torch.save({"keep": M.keep.state_dict(), "dec": M.dec.state_dict(), "enc": M.enc.state_dict(), "rec": M.rec.state_dict(), "args": vars(A), "step": step},

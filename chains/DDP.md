@@ -41,3 +41,19 @@ export WANDB_PROJECT=chopper-reproduction
 ```
 
 Rank zero logs one run per stage grouped by variant. Set `WANDB_ENTITY` to select a team. Keep the same account, entity, project and stage directory when restarting online. The stage's `wandb-id` is reused and updates already logged are skipped during replay. W&B uses stage optimizer updates as the horizontal axis. Training metrics aggregate all ranks every 100 examples, with validation metrics split by dataset. Checkpoints stay local.
+
+## Benchmark on the training host
+
+Run these sequentially on the same four idle GPUs. Each command uses five warmup updates and times the next 50 updates from the same stage-one shuffle. The benchmark skips validation, checkpoints and W&B. Compare the final BENCH lines, including peak allocated memory across ranks.
+
+```bash
+python chains/train_ddp.py original --benchmark 50
+python chains/train_ddp.py original --benchmark 50 --fast
+python chains/train_ddp.py original --benchmark 50 --fast --compile
+```
+
+The launcher uses eager mode by default. The optional compiled path enables ModernBERT's compiled MLPs and embeddings, limits Inductor to one compiler worker per rank and puts its caches under the run root. New sequence shapes may still trigger compilation. The previous compiled smoke test on rigga crashed with SIGSEGV. Successful benchmarking is required to establish throughput on this system.
+
+Fast mode preserves global row order, per-rank batch size and the optimizer schedule. The four ranks exchange token IDs, then reduce only the corresponding rows of the untied vocabulary embedding gradient. AdamW still receives a dense gradient. BF16 reduction order can change. Fast smoke tests and benchmarks compare the first reduction with dense synchronization, checking for omitted rows and relative L2 error above 1.6%. Fast mode also vectorizes span labels, uses DDP gradient bucket views and skips activation checkpointing for sequences up to 4,096 tokens. Longer sequences retain activation checkpointing.
+
+For training, omit `--benchmark 50` and add `--wandb`. Fast and compiled runs have distinct directories and restart from the pinned base unless they have their own recovery file. They never consume an existing baseline checkpoint. Repeat the selected flags for each dataset and for resume. The previous dense eager run remains available with its original command.

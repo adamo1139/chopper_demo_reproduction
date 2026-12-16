@@ -49,6 +49,12 @@ def signature(args, rows):
         for k, v in vars(args).items()
         if k not in ("wandb", "resume_every", "stop_after_save")
     }
+    # Preserve compatibility with original dense-reduction recovery files.
+    settings.pop("benchmark", None)
+    if not settings.get("compile"):
+        settings.pop("compile", None)
+    if not settings.get("fast"):
+        settings.pop("fast", None)
     order = hashlib.sha256()
     for c, _ in rows:
         order.update(json.dumps([c["dataset"], c["row"]]).encode())
