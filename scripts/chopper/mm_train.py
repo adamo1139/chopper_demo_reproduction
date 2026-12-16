@@ -57,7 +57,11 @@ ap.add_argument("--compile", action="store_true")
 ap.add_argument("--microbatch",type=int,default=1)
 ap.add_argument("--fast", action="store_true")
 ap.add_argument("--benchmark", type=int, default=0)
+import perf_options
+perf_options.add_options(ap)
 A = ap.parse_args()
+vectorize = A.fast or A.vectorize_labels
+checkpoint_limit = A.checkpoint_above if A.checkpoint_above is not None else (4096 if A.fast else 0)
 world = int(os.environ.get("WORLD_SIZE", "1"))
 rank = int(os.environ.get("RANK", "0"))
 if min(A.microbatch, A.accum, A.eval_every) < 1:
@@ -102,14 +106,14 @@ def encode(c, lab):
         a_, b_ = p0[k] + c0 - lead[k], p0[k] + c1 - lead[k]
         keepc[max(a_, 0):max(b_, 0)] = True
     e = tk(s, return_offsets_mapping=True, truncation=True, max_length=A.max_len)
-    y = ddp_fast.token_flags(keepc, e["offset_mapping"]) if A.fast else [float(keepc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
+    y = ddp_fast.token_flags(keepc, e["offset_mapping"]) if vectorize else [float(keepc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
     hopc = np.zeros(len(s) + 1, dtype=bool)
     for k, c0, c1 in lab["spans"]:
         if c["passages"][k].get("group", -1) >= 1:
             hopc[max(p0[k] + c0 - lead[k], 0):max(p0[k] + c1 - lead[k], 0)] = True
-    h = ddp_fast.token_flags(hopc, e["offset_mapping"]) if A.fast else [float(hopc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
+    h = ddp_fast.token_flags(hopc, e["offset_mapping"]) if vectorize else [float(hopc[a_:b_].any()) if b_ > a_ else 0.0 for a_, b_ in e["offset_mapping"]]
     dec = 1 if c["allin"] == 1.0 else 0                   # 1 = ANSWER, 0 = SEARCH
-    if A.fast: return s, e, y, dec, h
+    if vectorize: return s, e, y, dec, h
     return s, e, torch.tensor(y), dec, torch.tensor(h)
 
 
@@ -185,9 +189,12 @@ M = Chopper().to(dev)
 if (world > 1 or A.resume_every or A.benchmark) and _cfg.model_type == "modernbert":
     M.enc.config.reference_compile = A.compile
     log(f"ModernBERT compile={A.compile}, fast={A.fast}")
+log(f"attention={M.enc.config._attn_implementation} options={perf_options.flags(A)}")
+if A.gpu_mask:
+    ddp_fast.use_gpu_masks(M.enc)
 M.enc.gradient_checkpointing_enable() if hasattr(M.enc, "gradient_checkpointing_enable") else None
 opt = torch.optim.AdamW([{"params": M.enc.parameters(), "lr": A.lr},
-                         {"params": list(M.keep.parameters()) + list(M.dec.parameters()) + list(M.rec.parameters()), "lr": A.head_lr}], weight_decay=0.0)
+                         {"params": list(M.keep.parameters()) + list(M.dec.parameters()) + list(M.rec.parameters()), "lr": A.head_lr}], weight_decay=0.0, fused=True if A.fused_adamw else None)
 TR, VA = [x for sp in A.train_splits.split(",") for x in load(sp)], load(A.val_split)
 random.shuffle(TR)
 if A.curriculum:                                      # phase A = broad / weaker labels, C = best labels (trained under the LR anneal)
@@ -325,6 +332,10 @@ if resuming:
     log(f"Resumed {resume_path} after {start // batch} optimizer updates, {start}/{total} rows")
 if world > 1:
     dist.barrier(device_ids=[local])
+profile = None
+if A.profile:
+    from training_profile import Profile
+    profile = Profile(Path(A.out) / "profile.txt")
 t0 = time.time()
 for index, active, step in batches(total, world, rank, start, A.microbatch):
     metrics = {}
@@ -335,33 +346,43 @@ for index, active, step in batches(total, world, rank, start, A.microbatch):
         if world > 1: dist.barrier(device_ids=[local])
         bench_start = time.perf_counter()
         torch.cuda.reset_peak_memory_stats()
+    if profile: profile.begin(u, (step - stride) % batch == 0)
     f = min(1.0, (u + 1) / 50) * ((0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u / upd))) if A.lr_shape == "cosine"
                                   else min(1.0, max(0.05, (upd - u) / max(1, A.anneal * upd))))
     opt.param_groups[0]["lr"] = A.lr * f; opt.param_groups[1]["lr"] = A.head_lr * f
     if A.microbatch > 1:
         rows = [encode(*row) for row in TR[index:index + A.microbatch]]
+        if profile:
+            profile.lengths([len(r[1]["input_ids"]) for r in rows])
+            profile.mark("encode")
         ids, mask, y, dec, hw = microbatch.collate(rows, tk.pad_token_id, dev)
     else:
-        s, e, y, dec, hw = encode(c, lab); y = y.to(dev); hw = 1 + (A.hop_w - 1) * hw.to(dev)
+        s, e, y, dec, hw = encode(c, lab)
+        if profile:
+            profile.lengths([len(e["input_ids"])])
+            profile.mark("encode")
+        y = y.to(dev); hw = 1 + (A.hop_w - 1) * hw.to(dev)
         ids = torch.tensor([e["input_ids"]], device=dev)
-    if A.fast:
-        # Keep the low-memory path for long sequences on 24 GiB cards.
-        checkpoint = ids.numel() > 4096
+    if profile: profile.mark("collate + transfer")
+    if checkpoint_limit or A.fast:
+        checkpoint = ids.numel() > checkpoint_limit
         if M.enc.is_gradient_checkpointing != checkpoint:
             if checkpoint:
                 M.enc.gradient_checkpointing_enable()
             else:
                 M.enc.gradient_checkpointing_disable()
-        if world > 1:
+        if A.fast and world > 1:
             shared = ddp_fast.shared_ids(ids, A.max_len * A.microbatch, world)
     if A.microbatch > 1:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             kl, dl = model(ids, mask=mask)
+        if profile: profile.mark("forward")
         lk, ld = microbatch.losses(kl, dl, mask, y, dec, hw, A.keep_w, A.hop_w)
         loss = (lk + ld).sum() / (A.microbatch * A.accum)
     else:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             kl, dl, k1 = model(ids, both=True)
+        if profile: profile.mark("forward")
         kl, dl = kl.float(), dl.float()
 
         def keep_loss(kx):
@@ -371,7 +392,9 @@ for index, active, step in batches(total, world, rank, start, A.microbatch):
         ld = F.cross_entropy(dl.unsqueeze(0), torch.tensor([dec], device=dev), weight=W)
         # DDP averages across all four ranks, including a short final batch.
         loss = (lk + ld) / A.accum
+    if profile: profile.mark("loss")
     (loss if active else loss * 0).backward()
+    if profile: profile.mark("backward")
     if A.fast and world > 1:
         verify = bool(A.benchmark or A.smoke) and u == 0
         ddp_fast.reduce_rows(embedding.grad, shared, world, verify=verify)
@@ -385,9 +408,11 @@ for index, active, step in batches(total, world, rank, start, A.microbatch):
             q_ = kl.detach() > 0; t_ = y > 0
             tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
         if active: win.append((lk.detach().item(), ld.detach().item(), len(e["input_ids"]), tp_, fp_, fn_, tn_))
+    if profile: profile.mark("metrics")
     update_done = step % batch == 0 or step == total
     if update_done:
         torch.nn.utils.clip_grad_norm_(M.parameters(), 1.0); opt.step(); opt.zero_grad(set_to_none=True)
+    if profile: profile.mark("clip + optimizer")
     if update_done and (step // 100 > (u * batch) // 100 or A.smoke or step == total):
         if world > 1:
             gathered = [None] * world
@@ -408,13 +433,16 @@ for index, active, step in batches(total, world, rank, start, A.microbatch):
                        "train/rows_per_second": (step - start) / (time.time() - t0),
                        "gpu/rank0_peak_gib": torch.cuda.max_memory_allocated() / 2**30}
     if A.benchmark:
+        if profile: profile.end(update_done)
         if step == (A.benchmark + 5) * batch:
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - bench_start
             summary = torch.tensor([elapsed, torch.cuda.max_memory_allocated() / 2**30], device=dev)
             if world > 1: dist.all_reduce(summary, op=dist.ReduceOp.MAX)
             elapsed, peak = summary.tolist()
-            log(f"BENCH gpus={world} microbatch={A.microbatch} accum={A.accum} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
+            if profile: profile.report(A.benchmark, log)
+            label = "DIAGNOSTIC" if profile else "BENCH"
+            log(f"{label} gpus={world} microbatch={A.microbatch} accum={A.accum} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
                 f"{batch*A.benchmark/elapsed:.2f} rows/s peak={peak:.2f} GiB")
             if world > 1: dist.destroy_process_group()
             raise SystemExit

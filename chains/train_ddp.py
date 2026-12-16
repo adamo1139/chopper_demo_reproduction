@@ -133,7 +133,16 @@ def main():
         type=int,
         help="Gradient accumulation steps, defaults to global batch four when possible",
     )
+    sys.path.insert(0, str(ROOT / "scripts/chopper"))
+    import perf_options
+
+    perf_options.add_options(parser)
     args = parser.parse_args()
+    if args.profile and (args.gpus != 1 or not args.benchmark):
+        parser.error("--profile requires --gpus 1 --benchmark UPDATES")
+    if args.checkpoint_above is not None and args.checkpoint_above < 0:
+        parser.error("--checkpoint-above must be nonnegative")
+    opts = perf_options.flags(args)
     if args.microbatch < 1 or (args.accum is not None and args.accum < 1):
         parser.error("Batch sizes and accumulation must be positive")
     if args.accum is None:
@@ -171,6 +180,10 @@ def main():
         + ("-fast" if args.fast else "")
         + ("-compiled" if args.compile else "")
     )
+    if opts:
+        run = run.with_name(run.name + "-" + "-".join(opts))
+    if args.profile:
+        run = run.with_name(run.name + "-profile")
     # Subprocesses read these before importing Torch.
     if args.compile:
         for name in ("TORCH_COMPILE_DISABLE", "TORCHDYNAMO_DISABLE"):
@@ -232,6 +245,8 @@ def main():
     )
     if args.microbatch != 1 or batch != 4:
         config.update(microbatch=args.microbatch, accum=args.accum)
+    if opts:
+        config["performance"] = opts
     if args.compile:
         config["compile"] = True
     if args.fast:
@@ -254,6 +269,9 @@ def main():
         cmd = command(
             stage, flat, base, run, args.smoke, args.gpus, args.microbatch, args.accum
         )
+        cmd.extend("--" + opt for opt in opts)
+        if args.profile:
+            cmd.append("--profile")
         if args.compile:
             cmd.append("--compile")
         if args.fast:

@@ -81,3 +81,18 @@ done
 ```
 
 Omit `--benchmark 50` for training. Each nondefault batch configuration gets an independent run directory. Larger microbatches pad to the longest sequence within each local batch. Padding is masked out of attention and metrics. Losses are computed per example and divided by the nominal batch size even on short final batches. No length sorting is applied. On one GPU, `--fast` vectorizes token labeling and skips activation recomputation up to 4,096 padded tokens per forward pass.
+
+## Profile a single GPU
+
+Use the same batch configuration for both measurements. The first command synchronizes CUDA between phases and prints a CPU/CUDA operator table for one warmup update. It writes `profile.txt` under the diagnostic stage folder. Compare throughput using the ordinary BENCH line from a separate run without synchronization.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+args=(original --gpus 1 --microbatch 4 --accum 1)
+python -u chains/train_ddp.py "${args[@]}" --benchmark 15 --profile
+python -u chains/train_ddp.py "${args[@]}" --benchmark 50 --gpu-mask --vectorize-labels --checkpoint-above 16384 --fused-adamw
+```
+
+All four switches are independent. The GPU mask option targets Transformers 4.57.3 ModernBERT SDPA and constructs the local attention mask on the input device, with broadcast padding for global attention. It still uses dense local masks. The reported padding ratio compares actual token counts with the padded tensors. The attention area estimate compares squared lengths and does not measure kernel time.
+
+Vectorized labels use character prefix sums. The checkpoint threshold counts padded tokens per forward pass. Above the threshold, activation recomputation reduces memory use. This setting leaves recovery files unchanged. Fused AdamW can change numerical rounding. Each combination uses an independent output directory. If peak memory is excessive, lower the threshold or omit that switch. Rerun the same options without the benchmark flag for training.

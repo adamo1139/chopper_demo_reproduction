@@ -69,3 +69,32 @@ def reduce_rows(grad, ids, world, verify=False):
         if not (diff.norm() <= 0.016 * selected.float().norm()).item():
             raise RuntimeError("Embedding reduction differs from dense reference")
     # Keep a dense gradient so AdamW still updates momentum on absent rows.
+
+
+def gpu_masks(mask, dtype, radius):
+    """Match ModernBERT SDPA's additive masks, broadcasting global key padding."""
+    positions = torch.arange(mask.size(1), device=mask.device, dtype=torch.int32)
+    nearby = (positions[:, None] - positions[None, :]).abs_() <= radius
+    global_keys = torch.zeros_like(mask, dtype=dtype).masked_fill_(
+        ~mask.bool(), torch.finfo(dtype).min
+    )
+    global_keys = global_keys[:, None, None, :]
+    local = global_keys.masked_fill(~nearby, torch.finfo(dtype).min)
+    return global_keys, local
+
+
+def use_gpu_masks(encoder):
+    from types import MethodType
+
+    if (
+        encoder.config.model_type != "modernbert"
+        or encoder.config._attn_implementation != "sdpa"
+    ):
+        raise ValueError("--gpu-mask needs ModernBERT with SDPA")
+
+    def update(self, attention_mask, output_attentions=False):
+        if output_attentions:
+            raise ValueError("GPU mask path does not return attention weights")
+        return gpu_masks(attention_mask, self.dtype, self.config.local_attention // 2)
+
+    encoder._update_attention_mask = MethodType(update, encoder)
