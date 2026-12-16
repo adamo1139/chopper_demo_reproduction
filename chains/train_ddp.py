@@ -1,0 +1,167 @@
+"""Run the three universal Chopper stages with four GPUs and one row per GPU."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE_REV = "c5955035435e2bf121cde7f3c8863ef52ff35d82"
+DATA_REV = "e9955f283acb389c6f7774621c1c60cca3aa27c2"
+STAGES = [
+    ("train,train2,train3,wtrain", "val", 4500, []),
+    ("rrfull", "val", 9000, ["--keep-w", "0.15"]),
+    (
+        "cm8k,rrfull20,rrfull20b,mqu,mhtrain2,mhret,hpq,w2,qasper,msc",
+        "hs",
+        26000,
+        [
+            "--keep-w",
+            "0.15",
+            "--lr-shape",
+            "flat-anneal",
+            "--anneal",
+            "0.25",
+            "--pred-thr",
+            "0.5",
+            "--merge-gap",
+            "5",
+            "--min-run",
+            "4",
+        ],
+    ),
+]
+
+
+def files():
+    for split in [
+        "train",
+        "train2",
+        "train3",
+        "val",
+        "wtrain",
+        "rrfull",
+        *STAGES[2][0].split(","),
+        "hs",
+    ]:
+        folder = {
+            "train": "benchmark_chains",
+            "train2": "benchmark_chains",
+            "train3": "benchmark_chains",
+            "val": "benchmark_chains",
+            "wtrain": "wikipedia_chains",
+            "rrfull": "rerank_set",
+            "hs": "final_mix/val",
+        }.get(split, "final_mix/train")
+        for prefix in ("ctx", "qw"):
+            yield f"{folder}/{prefix}_{split}.jsonl"
+
+
+def command(stage, flat, base, run, smoke):
+    splits, val, interval, extra = STAGES[stage - 1]
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nproc-per-node=4",
+        str(ROOT / "scripts/chopper/mm_train.py"),
+        str(flat),
+        str(run / f"s{stage}"),
+        "--base",
+        str(base),
+        "--train-splits",
+        splits,
+        "--val-split",
+        val,
+        "--accum",
+        "1",
+        "--eval-every",
+        str(4 if smoke else interval),
+        *extra,
+    ]
+    if stage > 1:
+        cmd.extend(["--init", str(run / f"s{stage - 1}" / "chopper.pt")])
+    if smoke:
+        cmd.extend(["--smoke", "7"])
+    return cmd
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("variant", choices=["original", "pruned", "dropped"])
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--root", type=Path, default=ROOT / "ddp_runs")
+    args = parser.parse_args()
+    import torch
+    from huggingface_hub import HfApi, snapshot_download
+
+    if torch.cuda.device_count() != 4 or not torch.cuda.is_bf16_supported():
+        parser.error("Expose exactly four BF16 CUDA GPUs using CUDA_VISIBLE_DEVICES")
+    root = args.root.resolve()
+    run = root / (args.variant + ("-smoke" if args.smoke else ""))
+    if args.variant == "original":
+        repo, revision = "wiiiktor/chopper_demo", DATA_REV
+    else:
+        repo = "RockTheBoat/chopper_wikimulti_decontaminated_" + args.variant
+        revision = HfApi().dataset_info(repo).sha
+    base = root / "base" / BASE_REV
+    snapshot_download(
+        "jhu-clsp/mmBERT-base",
+        revision=BASE_REV,
+        local_dir=base,
+        allow_patterns=["*.json", "pytorch_model.bin"],
+    )
+    data = root / "data" / args.variant / revision
+    snapshot_download(
+        repo,
+        repo_type="dataset",
+        revision=revision,
+        local_dir=data,
+        allow_patterns=list(files()),
+        max_workers=3,
+    )
+    flat = data / "flat"
+    flat.mkdir(exist_ok=True)
+    for name in files():
+        src = data / name
+        dst = flat / src.name
+        if not src.is_file():
+            raise FileNotFoundError(src)
+        if not dst.is_symlink():
+            dst.symlink_to(src)
+        if dst.resolve() != src.resolve():
+            raise ValueError(dst)
+    run.mkdir(exist_ok=True)
+    config = dict(
+        dataset=repo,
+        revision=revision,
+        base=BASE_REV,
+        world=4,
+        torch=torch.__version__,
+        smoke=args.smoke,
+    )
+    manifest = run / "run.json"
+    if manifest.exists() and json.loads(manifest.read_text()) != config:
+        raise RuntimeError("Run settings changed. Choose a fresh --root.")
+    manifest.write_text(json.dumps(config, indent=2))
+    os.environ.setdefault("USE_TF", "0")
+    os.environ.setdefault("NCCL_P2P_LEVEL", "SYS")
+    os.environ["PYTHONUNBUFFERED"] = "1"
+    for stage in range(1, 2 if args.smoke else 4):
+        folder = run / f"s{stage}"
+        done = folder / "complete"
+        if done.exists() and (folder / "chopper.pt").is_file():
+            continue
+        cmd = command(stage, flat, base, run, args.smoke)
+        print("Running", *cmd, flush=True)
+        subprocess.run(cmd, check=True)
+        if not (folder / "chopper.pt").is_file():
+            raise RuntimeError("Missing checkpoint")
+        done.touch()
+
+
+if __name__ == "__main__":
+    main()

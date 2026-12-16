@@ -13,6 +13,9 @@ usage: .venv-gen/bin/python mm_train.py <mm dir> <out dir> [--lr 3e-5] [--accum 
 import argparse, json, math, os, random, time
 import numpy as np
 import torch
+import torch.distributed as dist
+from datetime import timedelta
+from ddp_rows import batches
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModel
@@ -44,12 +47,22 @@ ap.add_argument("--min-run", type=int, default=1, help="decode: drop kept runs s
 ap.add_argument("--pred-thr", type=float, default=0.5, help="KEEP threshold for the dumped fragments (2026-10-29: p>0.5 "
                 "keeps ~12% where Qwen keeps ~2%; p>0.9 = P .36 R .53)")
 A = ap.parse_args()
+world = int(os.environ.get("WORLD_SIZE", "1"))
+rank = int(os.environ.get("RANK", "0"))
+if world > 1:
+    if world != 4 or A.accum != 1 or A.eval_only or A.recycle or A.eval_every % world:
+        ap.error("DDP requires 4 ranks, --accum 1, evaluation every multiple of four rows, no recycling or eval-only")
+    local = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local)
+    dist.init_process_group("nccl", timeout=timedelta(minutes=60))
+    A.world_size = world
 os.makedirs(A.out, exist_ok=True)
 dev = "cuda"; torch.manual_seed(A.seed); random.seed(A.seed)
-LOG = open(os.path.join(A.out, "train.log"), "a")
+LOG = open(os.path.join(A.out, "train.log"), "a") if rank == 0 else None
 
 
 def log(s):
+    if rank != 0: return
     s = time.strftime("%H:%M:%S ") + s; print(s, flush=True); LOG.write(s + "\n"); LOG.flush()
 
 
@@ -258,17 +271,24 @@ if A.init:
     if "rec" in ck:
         M.rec.load_state_dict(ck["rec"])
     log(f"continuing from {A.init} (step {ck['step']}, splits {ck['args'].get('train_splits')})")
+model = M
+if world > 1:
+    M.rec.requires_grad_(False)  # unused without recycling
+    model = torch.nn.parallel.DistributedDataParallel(M, device_ids=[local], broadcast_buffers=False)
+    torch.manual_seed(A.seed + rank)
+    log(f"DDP ranks={world}, microbatch=1, accumulation=1, global batch={world}")
 hist = []; t0 = time.time(); win = []
 M.train(); opt.zero_grad(set_to_none=True)
-total = len(TR); upd = math.ceil(total / A.accum)
-for step, (c, lab) in enumerate(TR, 1):
-    u = (step - 1) // A.accum
+total = len(TR); batch = world * A.accum; upd = math.ceil(total / batch)
+for index, active, step in batches(total, world, rank):
+    c, lab = TR[index]
+    u = (step - 1) // batch
     f = min(1.0, (u + 1) / 50) * ((0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u / upd))) if A.lr_shape == "cosine"
                                   else min(1.0, max(0.05, (upd - u) / max(1, A.anneal * upd))))
     opt.param_groups[0]["lr"] = A.lr * f; opt.param_groups[1]["lr"] = A.head_lr * f
     s, e, y, dec, hw = encode(c, lab); y = y.to(dev); hw = 1 + (A.hop_w - 1) * hw.to(dev)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        kl, dl, k1 = M(torch.tensor([e["input_ids"]], device=dev), both=True)
+        kl, dl, k1 = model(torch.tensor([e["input_ids"]], device=dev), both=True)
     kl, dl = kl.float(), dl.float()
 
     def keep_loss(kx):
@@ -276,24 +296,37 @@ for step, (c, lab) in enumerate(TR, 1):
         return A.keep_w * (b * hw)[y > 0].sum() / hw[y > 0].sum() + (1 - A.keep_w) * b[y == 0].mean() if (y > 0).any() else b.mean()
     lk = keep_loss(kl) + (A.rec_w1 * keep_loss(k1) if k1 is not None else 0)
     ld = F.cross_entropy(dl.unsqueeze(0), torch.tensor([dec], device=dev), weight=W)
-    ((lk + ld) / A.accum).backward()
+    # DDP averages across all four ranks, including a short final batch.
+    loss = (lk + ld) / A.accum
+    (loss if active else loss * 0).backward()
     with torch.no_grad():                              # train-window KEEP quality at p>0.5 (chart: does it flatten?)
         q_ = kl.detach() > 0; t_ = y > 0
         tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
-    win.append((float(lk), float(ld), len(e["input_ids"]), tp_, fp_, fn_, tn_))
+    if active: win.append((float(lk), float(ld), len(e["input_ids"]), tp_, fp_, fn_, tn_))
     if step % A.accum == 0 or step == total:
         torch.nn.utils.clip_grad_norm_(M.parameters(), 1.0); opt.step(); opt.zero_grad(set_to_none=True)
     if step % 100 == 0 or A.smoke:
-        w = np.array(win); win.clear()
+        if world > 1:
+            gathered = [None] * world
+            dist.all_gather_object(gathered, win)
+            w = np.array([row for rows in gathered for row in rows])
+        else:
+            w = np.array(win)
+        win.clear()
         tp_, fp_, fn_, tn_ = w[:, 3].sum(), w[:, 4].sum(), w[:, 5].sum(), w[:, 6].sum()
         bal = 0.5 * (tp_ / max(1, tp_ + fn_) + tn_ / max(1, tn_ + fp_)); f1_ = 2 * tp_ / max(1, 2 * tp_ + fp_ + fn_)
         log(f"step {step}/{total} | keepL {w[:, 0].mean():.3f} decL {w[:, 1].mean():.3f} | train KEEP@0.5 bal-acc {bal:.3f} F1 {f1_:.3f} | len {w[:, 2].mean():.0f} | "
             f"{(time.time() - t0) / step:.2f}s/step | peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB")
-    if step % A.eval_every == 0 or step == total:
+    evaluate_now = step % A.eval_every == 0 or step == total
+    if evaluate_now and rank == 0:
         torch.save({"keep": M.keep.state_dict(), "dec": M.dec.state_dict(), "enc": M.enc.state_dict(), "rec": M.rec.state_dict(), "args": vars(A), "step": step},
                    os.path.join(A.out, "chopper.pt"))
         if not os.path.lexists(os.path.join(A.out, "reader.pt")):   # old name, for chains written before the rename
             os.symlink("chopper.pt", os.path.join(A.out, "reader.pt"))
         hist.append({"step": step, **evaluate(step)})
         json.dump(hist, open(os.path.join(A.out, "evals.json"), "w"), indent=1)
+    if evaluate_now and world > 1:
+        dist.barrier(device_ids=[local])
 log("MM TRAIN DONE")
+if world > 1:
+    dist.destroy_process_group()
