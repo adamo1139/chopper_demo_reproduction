@@ -67,9 +67,13 @@ def signature(args, rows):
 
 
 def save(path, model, optimizer, signature, step, update, history, window):
-    rank = dist.get_rank()
-    states = [None] * dist.get_world_size() if rank == 0 else None
-    dist.gather_object(dict(rng=rng_state(), window=window), states, dst=0)
+    local = dict(rng=rng_state(), window=window)
+    if dist.is_initialized():
+        rank = dist.get_rank()
+        states = [None] * dist.get_world_size() if rank == 0 else None
+        dist.gather_object(local, states, dst=0)
+    else:
+        rank, states = 0, [local]
     if rank == 0:
         atomic_save(
             dict(
@@ -83,7 +87,8 @@ def save(path, model, optimizer, signature, step, update, history, window):
             ),
             path,
         )
-    dist.barrier(device_ids=[torch.cuda.current_device()])
+    if dist.is_initialized():
+        dist.barrier(device_ids=[torch.cuda.current_device()])
 
 
 def load(path, model, optimizer, signature, rank, world):
@@ -94,7 +99,8 @@ def load(path, model, optimizer, signature, rank, world):
         state["signature"] != signature
         or len(state["ranks"]) != world
         or not 0 < start < signature["rows"]
-        or start != state["update"] * world
+        or start
+        != state["update"] * world * signature.get("settings", {}).get("accum", 1)
     ):
         raise ValueError(f"Incompatible training state in {path}")
     model.load_state_dict(state["model"])
@@ -124,7 +130,7 @@ def tracking(args, total, updates):
             "stage": folder.name,
             "rows": total,
             "updates": updates,
-            "global_batch": args.world_size,
+            "global_batch": args.world_size * args.accum,
             "accum": args.accum,
             "seed": args.seed,
             "lr": args.lr,

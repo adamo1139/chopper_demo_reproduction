@@ -57,3 +57,14 @@ The launcher uses eager mode by default. The optional compiled path enables Mode
 Fast mode preserves global row order, per-rank batch size and the optimizer schedule. The four ranks exchange token IDs, then reduce only the corresponding rows of the untied vocabulary embedding gradient. AdamW still receives a dense gradient. BF16 reduction order can change. Fast smoke tests and benchmarks compare the first reduction with dense synchronization, checking for omitted rows and relative L2 error above 1.6%. Fast mode also vectorizes span labels, uses DDP gradient bucket views and skips activation checkpointing for sequences up to 4,096 tokens. Longer sequences retain activation checkpointing.
 
 For training, omit `--benchmark 50` and add `--wandb`. Fast and compiled runs have distinct directories and restart from the pinned base unless they have their own recovery file. They never consume an existing baseline checkpoint. Repeat the selected flags for each dataset and for resume. The previous dense eager run remains available with its original command.
+
+## Single GPU
+
+Use one visible GPU and four accumulation steps for the same global batch and shuffled examples. This runs the trainer directly without a distributed process group. Compilation is disabled by default.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -u chains/train_ddp.py original --gpus 1 --benchmark 50
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -u chains/train_ddp.py original --gpus 1 --wandb
+```
+
+The benchmark performs 20 warmup examples and times the next 200 examples. Full training writes to `ddp_runs/original-single` and uses the same 2,000-update recovery interval. Single-GPU and four-GPU runs use independent recovery files and W&B IDs.

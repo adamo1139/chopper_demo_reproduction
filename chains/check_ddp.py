@@ -42,3 +42,14 @@ for stage, (splits, val, interval, _) in enumerate(STAGES, 1):
     assert interval % 4 == 0
     assert ("--init" in cmd) == (stage > 1)
 print("DDP row coverage and launch settings passed")
+
+for stage in range(1, 4):
+    cmd = command(stage, Path("flat"), Path("base"), Path("run"), False, 1)
+    assert "torch.distributed.run" not in cmd and cmd[1].endswith("mm_train.py")
+    assert cmd[cmd.index("--accum") + 1] == "4"
+for size in (7, 54000, 54923, 102654):
+    serial = [i for i, _, _ in batches(size, 1, 0)]
+    parallel = zip(*(batches(size, 4, r) for r in range(4)), strict=True)
+    for u, group in enumerate(parallel):
+        assert serial[u * 4 : u * 4 + 4] == [i for i, active, _ in group if active]
+print("Single GPU launch and optimizer batch ordering passed")

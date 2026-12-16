@@ -58,15 +58,17 @@ ap.add_argument("--benchmark", type=int, default=0)
 A = ap.parse_args()
 world = int(os.environ.get("WORLD_SIZE", "1"))
 rank = int(os.environ.get("RANK", "0"))
-if (A.resume_every or A.wandb or A.fast or A.benchmark) and world != 4:
-    ap.error("Rolling saves and tracking require the four-GPU launcher")
+if A.fast and world != 4:
+    ap.error("--fast requires four GPUs")
+if (A.resume_every or A.wandb or A.benchmark) and world * A.accum != 4:
+    ap.error("Launcher requires four examples per update")
+A.world_size = world
 if world > 1:
     if world != 4 or A.accum != 1 or A.eval_only or A.recycle or A.eval_every % world:
         ap.error("DDP requires 4 ranks, --accum 1, evaluation every multiple of four rows, no recycling or eval-only")
     local = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local)
     dist.init_process_group("nccl", timeout=timedelta(minutes=60))
-    A.world_size = world
 os.makedirs(A.out, exist_ok=True)
 dev = "cuda"; torch.manual_seed(A.seed); random.seed(A.seed)
 LOG = open(os.path.join(A.out, "train.log"), "a") if rank == 0 else None
@@ -174,7 +176,7 @@ class Chopper(nn.Module):
 _cfg = __import__("transformers").AutoConfig.from_pretrained(A.base)
 WIN = (_cfg.max_position_embeddings - 2) if _cfg.max_position_embeddings <= 1024 else 0
 M = Chopper().to(dev)
-if world > 1 and _cfg.model_type == "modernbert":
+if (world > 1 or A.resume_every or A.benchmark) and _cfg.model_type == "modernbert":
     M.enc.config.reference_compile = A.compile
     log(f"ModernBERT compile={A.compile}, fast={A.fast}")
 M.enc.gradient_checkpointing_enable() if hasattr(M.enc, "gradient_checkpointing_enable") else None
@@ -322,9 +324,9 @@ for index, active, step in batches(total, world, rank, start):
     metrics = {}
     c, lab = TR[index]
     u = (step - 1) // batch
-    if A.benchmark and u == 5:
+    if A.benchmark and step == 5 * batch + world:
         torch.cuda.synchronize()
-        dist.barrier(device_ids=[local])
+        if world > 1: dist.barrier(device_ids=[local])
         bench_start = time.perf_counter()
         torch.cuda.reset_peak_memory_stats()
     f = min(1.0, (u + 1) / 50) * ((0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u / upd))) if A.lr_shape == "cosine"
@@ -362,9 +364,10 @@ for index, active, step in batches(total, world, rank, start):
         q_ = kl.detach() > 0; t_ = y > 0
         tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
     if active: win.append((lk.detach().item(), ld.detach().item(), len(e["input_ids"]), tp_, fp_, fn_, tn_))
-    if step % A.accum == 0 or step == total:
+    update_done = step % batch == 0 or step == total
+    if update_done:
         torch.nn.utils.clip_grad_norm_(M.parameters(), 1.0); opt.step(); opt.zero_grad(set_to_none=True)
-    if step % 100 == 0 or A.smoke or step == total:
+    if step % 100 == 0 or (A.smoke and update_done) or step == total:
         if world > 1:
             gathered = [None] * world
             dist.all_gather_object(gathered, win)
@@ -384,15 +387,15 @@ for index, active, step in batches(total, world, rank, start):
                        "train/rows_per_second": (step - start) / (time.time() - t0),
                        "gpu/rank0_peak_gib": torch.cuda.max_memory_allocated() / 2**30}
     if A.benchmark:
-        if u + 1 == A.benchmark + 5:
+        if step == (A.benchmark + 5) * batch:
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - bench_start
             summary = torch.tensor([elapsed, torch.cuda.max_memory_allocated() / 2**30], device=dev)
-            dist.all_reduce(summary, op=dist.ReduceOp.MAX)
+            if world > 1: dist.all_reduce(summary, op=dist.ReduceOp.MAX)
             elapsed, peak = summary.tolist()
-            log(f"BENCH fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
+            log(f"BENCH gpus={world} accum={A.accum} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
                 f"{batch*A.benchmark/elapsed:.2f} rows/s peak={peak:.2f} GiB")
-            dist.destroy_process_group()
+            if world > 1: dist.destroy_process_group()
             raise SystemExit
         continue
     evaluate_now = step % A.eval_every == 0 or step == total
@@ -409,13 +412,13 @@ for index, active, step in batches(total, world, rank, start):
     ddp_state.log_metrics(tracker, u + 1, step, metrics)
     if evaluate_now and world > 1:
         dist.barrier(device_ids=[local])
-    if A.resume_every and (u + 1) % A.resume_every == 0 and step < total:
+    if update_done and A.resume_every and (u + 1) % A.resume_every == 0 and step < total:
         ddp_state.save(resume_path, M, opt, signature, step, u + 1, hist, win)
         log(f"Saved {resume_path} after {u + 1} optimizer updates, {step}/{total} rows")
         if A.stop_after_save:
             if tracker is not None:
                 tracker.finish()
-            dist.destroy_process_group()
+            if world > 1: dist.destroy_process_group()
             raise SystemExit
 if tracker is not None:
     tracker.finish()

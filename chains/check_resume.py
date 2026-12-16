@@ -25,6 +25,25 @@ class Recovery(unittest.TestCase):
                     list(batches(size, 4, rank))[2000:],
                 )
 
+    def test_single(self):
+        sig = dict(rows=8003, settings=dict(accum=4))
+        model, opt = Mock(), Mock()
+        model.state_dict.return_value = opt.state_dict.return_value = {}
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(state, "rng_state", return_value={}),
+            patch.object(state, "restore_rng"),
+        ):
+            path = Path(root) / "latest.pt"
+            state.save(path, model, opt, sig, 8000, 2000, [], [])
+            start, _, _ = state.load(path, model, opt, sig, 0, 1)
+            self.assertEqual(
+                list(batches(8003, 1, 0, start)),
+                [(i, True, i + 1) for i in range(8000, 8003)],
+            )
+            with self.assertRaises(ValueError):
+                state.load(path, model, opt, sig, 0, 4)
+
     def test_atomic(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "latest.pt"

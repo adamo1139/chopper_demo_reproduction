@@ -1,4 +1,4 @@
-"""Run the three universal Chopper stages with four GPUs and one row per GPU."""
+"""Run the three universal Chopper stages on one or four GPUs with four examples per update."""
 
 import argparse
 import json
@@ -59,14 +59,15 @@ def files():
             yield f"{folder}/{prefix}_{split}.jsonl"
 
 
-def command(stage, flat, base, run, smoke):
+def command(stage, flat, base, run, smoke, gpus=4):
     splits, val, interval, extra = STAGES[stage - 1]
     cmd = [
         sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nproc-per-node=4",
+        *(
+            ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=4"]
+            if gpus == 4
+            else []
+        ),
         str(ROOT / "scripts/chopper/mm_train.py"),
         str(flat),
         str(run / f"s{stage}"),
@@ -77,7 +78,7 @@ def command(stage, flat, base, run, smoke):
         "--val-split",
         val,
         "--accum",
-        "1",
+        str(4 // gpus),
         "--eval-every",
         str(4 if smoke else interval),
         *extra,
@@ -119,7 +120,13 @@ def main():
         action="store_true",
         help="Enable ModernBERT compiled embeddings and MLPs",
     )
+    parser.add_argument("--gpus", type=int, choices=(1, 4), default=4)
     args = parser.parse_args()
+    if args.gpus == 1 and args.fast:
+        parser.error("--fast uses distributed reductions and requires four GPUs")
+    if args.gpus == 1:
+        for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
     if args.benchmark is not None and (args.benchmark < 1 or args.wandb):
         parser.error("Use a positive benchmark length without --wandb")
     if args.resume_test:
@@ -127,14 +134,17 @@ def main():
     import torch
     from huggingface_hub import HfApi, snapshot_download
 
-    if torch.cuda.device_count() != 4 or not torch.cuda.is_bf16_supported():
-        parser.error("Expose exactly four BF16 CUDA GPUs using CUDA_VISIBLE_DEVICES")
+    if torch.cuda.device_count() != args.gpus or not torch.cuda.is_bf16_supported():
+        parser.error(
+            f"Expose exactly {args.gpus} BF16 CUDA device(s) using CUDA_VISIBLE_DEVICES"
+        )
     root = args.root.resolve()
     suffix = "-resume-test" if args.resume_test else "-smoke" if args.smoke else ""
     if args.benchmark:
         suffix = "-bench" if args.fast else "-bench-base"
     run = root / (
         args.variant
+        + ("-single" if args.gpus == 1 else "")
         + suffix
         + ("-fast" if args.fast else "")
         + ("-compiled" if args.compile else "")
@@ -194,7 +204,7 @@ def main():
         dataset=repo,
         revision=revision,
         base=BASE_REV,
-        world=4,
+        world=args.gpus,
         torch=torch.__version__,
         smoke=args.smoke,
     )
@@ -217,7 +227,7 @@ def main():
             latest.unlink(missing_ok=True)
             print("Already completed", folder)
             continue
-        cmd = command(stage, flat, base, run, args.smoke)
+        cmd = command(stage, flat, base, run, args.smoke, args.gpus)
         if args.compile:
             cmd.append("--compile")
         if args.fast:
