@@ -67,3 +67,14 @@ for mb in (1, 2, 4):
     assert cmd[cmd.index("--microbatch") + 1] == str(mb)
     assert cmd[cmd.index("--accum") + 1] == str(4 // mb)
 print("Microbatch CLI, tails, losses and gradients passed")
+
+from packed import layout
+
+for n in range(1, 5):
+    ids, mask, *_ = microbatch.collate(rows[:n], 0, "cpu")
+    tokens, flat, positions, cu = layout(ids, mask)
+    assert cu.dtype == torch.int32 and cu.tolist() == [0, 4, 6, 9, 14][: n + 1]
+    assert tokens.tolist() == positions[0].tolist()
+    restored = torch.zeros_like(ids).flatten().index_copy_(0, flat, tokens)
+    assert torch.equal(restored.view_as(ids), ids)
+print("Packed boundaries, positions and tail restoration passed")

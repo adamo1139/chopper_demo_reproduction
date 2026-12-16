@@ -96,3 +96,13 @@ python -u chains/train_ddp.py "${args[@]}" --benchmark 50 --gpu-mask --vectorize
 All four switches are independent. The GPU mask option targets Transformers 4.57.3 ModernBERT SDPA and constructs the local attention mask on the input device, with broadcast padding for global attention. It still uses dense local masks. The reported padding ratio compares actual token counts with the padded tensors. The attention area estimate compares squared lengths and does not measure kernel time.
 
 Vectorized labels use character prefix sums. The checkpoint threshold counts padded tokens per forward pass. Above the threshold, activation recomputation reduces memory use. This setting leaves recovery files unchanged. Fused AdamW can change numerical rounding. Each combination uses an independent output directory. If peak memory is excessive, lower the threshold or omit that switch. Rerun the same options without the benchmark flag for training.
+
+## Experimental variable-length attention
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -u chains/train_ddp.py original --gpus 1 --microbatch 4 --accum 1 --packed --benchmark 50
+```
+
+Packing operates inside each existing microbatch. Sequence boundaries isolate attention and reset rotary positions. The encoder processes real tokens only, then restores padded coordinates for the original heads and losses. No examples are merged, sorted or skipped. The three original stages still take 13,500, 13,731 and 25,664 optimizer updates at global batch four.
+
+This option uses private PyTorch 2.9 CUDA kernels for global and local attention, retaining the pinned ModernBERT rotary embeddings. Before training, it checks both attention windows and gradients against a dense reference on synthetic inputs, then compares hidden states on a short masked batch. These checks are numerical sanity tests. BF16 kernel differences can affect training. The launcher uses a separate output directory. Omit both `--gpu-mask` and `--compile` when testing packed attention.

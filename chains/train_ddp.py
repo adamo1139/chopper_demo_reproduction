@@ -142,6 +142,8 @@ def main():
         parser.error("--profile requires --gpus 1 --benchmark UPDATES")
     if args.checkpoint_above is not None and args.checkpoint_above < 0:
         parser.error("--checkpoint-above must be nonnegative")
+    if args.packed and (args.gpu_mask or args.compile):
+        parser.error("--packed replaces --gpu-mask and requires eager mode")
     opts = perf_options.flags(args)
     if args.microbatch < 1 or (args.accum is not None and args.accum < 1):
         parser.error("Batch sizes and accumulation must be positive")

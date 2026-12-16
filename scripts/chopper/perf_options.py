@@ -3,6 +3,11 @@
 
 def add_options(parser):
     parser.add_argument(
+        "--packed",
+        action="store_true",
+        help="Run the pinned mmBERT layers with variable-length CUDA FlashAttention",
+    )
+    parser.add_argument(
         "--profile",
         action="store_true",
         help="Synchronize and profile one GPU during --benchmark",
@@ -31,7 +36,7 @@ def add_options(parser):
 def flags(args):
     opts = [
         name
-        for name in ("gpu-mask", "fused-adamw", "vectorize-labels")
+        for name in ("gpu-mask", "fused-adamw", "vectorize-labels", "packed")
         if getattr(args, name.replace("-", "_"))
     ]
     if args.checkpoint_above is not None:

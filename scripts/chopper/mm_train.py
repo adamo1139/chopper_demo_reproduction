@@ -127,6 +127,12 @@ class Chopper(nn.Module):
         nn.init.zeros_(self.rec.weight); nn.init.zeros_(self.rec.bias)
 
     def forward(self, ids, both=False, mask=None):
+        if A.packed:
+            h = packed.encode(self.enc, ids, mask).float()
+            k, d = self.keep(h).squeeze(-1), self.dec(h[:, 0])
+            if mask is not None:
+                return k, d
+            return (k[0], d[0], None) if both else (k[0], d[0])
         if mask is not None:
             h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state.float()
             return self.keep(h).squeeze(-1), self.dec(h[:, 0])
@@ -190,6 +196,13 @@ if (world > 1 or A.resume_every or A.benchmark) and _cfg.model_type == "modernbe
     M.enc.config.reference_compile = A.compile
     log(f"ModernBERT compile={A.compile}, fast={A.fast}")
 log(f"attention={M.enc.config._attn_implementation} options={perf_options.flags(A)}")
+if A.packed:
+    import packed
+    if A.compile or A.gpu_mask or A.recycle or WIN:
+        ap.error("Packed attention requires the standard eager mmBERT setup")
+    packed.check(dev, _cfg.hidden_size // _cfg.num_attention_heads, _cfg.local_attention // 2)
+    packed.verify_encoder(M.enc, dev)
+    log("Packed attention passed dense output, gradient and encoder checks")
 if A.gpu_mask:
     ddp_fast.use_gpu_masks(M.enc)
 M.enc.gradient_checkpointing_enable() if hasattr(M.enc, "gradient_checkpointing_enable") else None
@@ -318,6 +331,7 @@ log(f"GPUs={world}, microbatch={A.microbatch}, accumulation={A.accum}, global ba
 hist = []; t0 = time.time(); win = []
 M.train(); opt.zero_grad(set_to_none=True)
 total = len(TR); stride = world * A.microbatch; batch = stride * A.accum; upd = math.ceil(total / batch)
+log(f"Stage schedule: {upd} optimizer updates, {total} examples")
 if A.benchmark and (A.benchmark + 5) * batch >= total:
     ap.error("Benchmark exceeds the available training rows")
 start = 0
@@ -442,7 +456,7 @@ for index, active, step in batches(total, world, rank, start, A.microbatch):
             elapsed, peak = summary.tolist()
             if profile: profile.report(A.benchmark, log)
             label = "DIAGNOSTIC" if profile else "BENCH"
-            log(f"{label} gpus={world} microbatch={A.microbatch} accum={A.accum} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
+            log(f"{label} gpus={world} microbatch={A.microbatch} accum={A.accum} packed={A.packed} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
                 f"{batch*A.benchmark/elapsed:.2f} rows/s peak={peak:.2f} GiB")
             if world > 1: dist.destroy_process_group()
             raise SystemExit

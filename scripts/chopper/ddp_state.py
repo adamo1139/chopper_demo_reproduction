@@ -51,7 +51,14 @@ def signature(args, rows):
     }
     # Preserve compatibility with original dense-reduction recovery files.
     settings.pop("benchmark", None)
-    for name in ("profile", "gpu_mask", "fused_adamw", "vectorize_labels", "checkpoint_above"):
+    for name in (
+        "profile",
+        "packed",
+        "gpu_mask",
+        "fused_adamw",
+        "vectorize_labels",
+        "checkpoint_above",
+    ):
         if not settings.get(name):
             settings.pop(name, None)
     if settings.get("microbatch") == 1:
