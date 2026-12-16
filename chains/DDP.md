@@ -106,3 +106,40 @@ CUDA_VISIBLE_DEVICES=0 python -u chains/train_ddp.py original --gpus 1 --microba
 Packing operates inside each existing microbatch. Sequence boundaries isolate attention and reset rotary positions. The encoder processes real tokens only, then restores padded coordinates for the original heads and losses. No examples are merged, sorted or skipped. The three original stages still take 13,500, 13,731 and 25,664 optimizer updates at global batch four.
 
 This option uses private PyTorch 2.9 CUDA kernels for global and local attention, retaining the pinned ModernBERT rotary embeddings. Before training, it checks both attention windows and gradients against a dense reference on synthetic inputs, then compares hidden states on a short masked batch. These checks are numerical sanity tests. BF16 kernel differences can affect training. The launcher uses a separate output directory. Omit both `--gpu-mask` and `--compile` when testing packed attention.
+
+## Four independent training runs
+
+The comparison uses one GPU per variant with microbatch four, one update per batch, packed attention, vectorized labels, fused AdamW and activation checkpointing only above 32,768 padded tokens. Model seed 0 is shared. Each variant starts from the same pretrained base and continues through its own three stages.
+
+Run one command per free GPU. The wrapper enables W&B, keeps console logs and uses the original pinned Hugging Face cache.
+
+```bash
+bash chains/run_variant.sh original 0
+bash chains/run_variant.sh dropped 1
+bash chains/run_variant.sh pruned 2
+bash chains/run_variant.sh random 3
+```
+
+| Variant | Rows | Passage occurrences | Optimizer updates |
+|---|---:|---:|---:|
+| Original | 211,577 | 3,225,941 | 52,895 |
+| Dropped | 103,649 | 1,524,898 | 25,913 |
+| Pruned | 180,575 | 2,585,430 | 45,145 |
+| Random | 180,575 | 2,585,430 | 45,145 |
+
+The launcher accepts `--from-original` to apply the [audit's frozen decisions](https://github.com/adamo1139/exploratory_contamination_check/blob/main/docs/pruning/decisions.csv.gz) in memory for dropped and pruned. The default for those variants is still a direct download from RockTheBoat. Random always uses the local plan. Training JSONL pairs are checked against SHA-256 digests before filtering. The validation inputs stay unchanged. Choose the same flags when resuming.
+
+### Random control for targeted pruning
+
+The random plan uses seed 20261217, separate from the training seed. For each of 15 training splits, group rows by dataset, answerability, original passage count and number of safely removable negatives. Shuffle the distribution of actions within each group, including whole-row deletion, no change and each count of negatives to remove. Sample negative positions uniformly without replacement, preserve survivor order and remap KEEP spans. Group membership, evidence positions and KEEP spans protect a passage from removal. Ambiguous answerability forms a separate group.
+
+Both pruned and random drop 31,002 rows and edit 76,926 others by removing 175,161 negative occurrences. Of the deletions, 9,831 rows are common to both. The control can retain overlap and may also remove matches by chance. Matching counts does not guarantee identical token counts or difficulty. Compare pruned with random to assess targeting at matched size. Dropped has no corresponding size-matched control in this design.
+
+To regenerate the plan and standalone paired JSONL dataset, use an audit checkout with the archived original and built release folders. Run the following in the reproduction repository, setting AUDIT to that checkout. The output directory must be new.
+
+```bash
+python scripts/chopper/random_control.py --audit "$AUDIT" --output "$AUDIT/results/random_control_20261217"
+python chains/check_controls.py --audit "$AUDIT"
+```
+
+The check compares each reconstructed JSON object and validation file against the three materialized variants. The compressed control plan contains source hashes and row actions. A null action removes the row. A list gives zero-based passage positions to remove, with an empty list preserving the row.

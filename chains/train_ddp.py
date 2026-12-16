@@ -96,7 +96,7 @@ def command(stage, flat, base, run, smoke, gpus=4, microbatch=1, accum=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=["original", "pruned", "dropped"])
+    parser.add_argument("variant", choices=["original", "pruned", "dropped", "random"])
     tests = parser.add_mutually_exclusive_group()
     tests.add_argument("--smoke", action="store_true")
     tests.add_argument(
@@ -137,7 +137,15 @@ def main():
     import perf_options
 
     perf_options.add_options(parser)
+    parser.add_argument(
+        "--from-original",
+        action="store_true",
+        help="Apply frozen filters to the original cache instead of downloading filtered splits",
+    )
     args = parser.parse_args()
+    overlay = args.variant == "random" or (
+        args.from_original and args.variant in ("dropped", "pruned")
+    )
     if args.profile and (args.gpus != 1 or not args.benchmark):
         parser.error("--profile requires --gpus 1 --benchmark UPDATES")
     if args.checkpoint_above is not None and args.checkpoint_above < 0:
@@ -200,7 +208,7 @@ def main():
         os.environ["TORCH_COMPILE_DISABLE"] = "1"
         os.environ["TORCHDYNAMO_DISABLE"] = "1"
     manifest = run / "run.json"
-    if args.variant == "original":
+    if args.variant == "original" or overlay:
         repo, revision = "wiiiktor/chopper_demo", DATA_REV
     else:
         repo = "RockTheBoat/chopper_wikimulti_decontaminated_" + args.variant
@@ -216,7 +224,7 @@ def main():
         local_dir=base,
         allow_patterns=["*.json", "pytorch_model.bin"],
     )
-    data = root / "data" / args.variant / revision
+    data = root / "data" / ("original" if overlay else args.variant) / revision
     snapshot_download(
         repo,
         repo_type="dataset",
@@ -245,6 +253,17 @@ def main():
         torch=torch.__version__,
         smoke=args.smoke,
     )
+    if overlay:
+        import random_control
+
+        plan = (
+            random_control.PLAN if args.variant == "random" else random_control.TARGET
+        )
+        config.update(
+            filter_variant=args.variant, filter_sha256=random_control.digest(plan)
+        )
+        if args.variant == "random":
+            config["control_seed"] = random_control.SEED
     if args.microbatch != 1 or batch != 4:
         config.update(microbatch=args.microbatch, accum=args.accum)
     if opts:
@@ -271,6 +290,8 @@ def main():
         cmd = command(
             stage, flat, base, run, args.smoke, args.gpus, args.microbatch, args.accum
         )
+        if overlay:
+            cmd.extend(["--filter-variant", args.variant])
         cmd.extend("--" + opt for opt in opts)
         if args.profile:
             cmd.append("--profile")

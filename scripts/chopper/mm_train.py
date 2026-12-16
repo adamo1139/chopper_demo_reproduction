@@ -59,6 +59,7 @@ ap.add_argument("--fast", action="store_true")
 ap.add_argument("--benchmark", type=int, default=0)
 import perf_options
 perf_options.add_options(ap)
+ap.add_argument("--filter-variant", choices=("dropped","pruned","random"))
 A = ap.parse_args()
 vectorize = A.fast or A.vectorize_labels
 checkpoint_limit = A.checkpoint_above if A.checkpoint_above is not None else (4096 if A.fast else 0)
@@ -92,7 +93,14 @@ SEP = f" {tk.sep_token} " if tk.sep_token else "\n\n"
 def load(split):
     C = [json.loads(l) for l in open(f"{A.mm}/ctx_{split}.jsonl")]
     L = {(d["dataset"], d["row"]): d for d in map(json.loads, open(f"{A.mm}/qw_{split}.jsonl"))}
-    return [(c, L[(c["dataset"], c["row"])]) for c in C if (c["dataset"], c["row"]) in L]
+    rows = [(c, L[(c["dataset"], c["row"])]) for c in C if (c["dataset"], c["row"]) in L]
+    if A.filter_variant and split not in ("val","hs"):
+        import random_control
+        if len(rows) != len(C) or len(rows) != len(L):
+            raise ValueError(f"Unmatched training labels in {split}")
+        rows = random_control.control_rows(rows, Path(A.mm)/f"ctx_{split}.jsonl",
+                                          Path(A.mm)/f"qw_{split}.jsonl", A.filter_variant)
+    return rows
 
 
 def encode(c, lab):

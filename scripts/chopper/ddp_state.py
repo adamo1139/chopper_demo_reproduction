@@ -51,6 +51,8 @@ def signature(args, rows):
     }
     # Preserve compatibility with original dense-reduction recovery files.
     settings.pop("benchmark", None)
+    if not settings.get("filter_variant"):
+        settings.pop("filter_variant", None)
     for name in (
         "profile",
         "packed",
