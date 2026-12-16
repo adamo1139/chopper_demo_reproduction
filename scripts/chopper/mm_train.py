@@ -16,6 +16,8 @@ import torch
 import torch.distributed as dist
 from datetime import timedelta
 from ddp_rows import batches
+from pathlib import Path
+import ddp_state
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModel
@@ -46,9 +48,14 @@ ap.add_argument("--merge-gap", type=int, default=0, help="decode: fill gaps of â
 ap.add_argument("--min-run", type=int, default=1, help="decode: drop kept runs shorter than this many tokens")
 ap.add_argument("--pred-thr", type=float, default=0.5, help="KEEP threshold for the dumped fragments (2026-10-29: p>0.5 "
                 "keeps ~12% where Qwen keeps ~2%; p>0.9 = P .36 R .53)")
+ap.add_argument("--wandb", action="store_true")
+ap.add_argument("--resume-every", type=int, default=0, help="DDP optimizer updates per rolling save")
+ap.add_argument("--stop-after-save", action="store_true", help=argparse.SUPPRESS)
 A = ap.parse_args()
 world = int(os.environ.get("WORLD_SIZE", "1"))
 rank = int(os.environ.get("RANK", "0"))
+if (A.resume_every or A.wandb) and world != 4:
+    ap.error("Rolling saves and tracking require the four-GPU launcher")
 if world > 1:
     if world != 4 or A.accum != 1 or A.eval_only or A.recycle or A.eval_every % world:
         ap.error("DDP requires 4 ranks, --accum 1, evaluation every multiple of four rows, no recycling or eval-only")
@@ -265,12 +272,15 @@ if A.eval_only:
         M.rec.load_state_dict(ck["rec"]); A.recycle = ck["args"].get("recycle", 0)
     log(f"eval only: {A.eval_only} (step {ck['step']}) | KEEP threshold {A.pred_thr}")
     evaluate(f"{ck['step']} @p>{A.pred_thr}"); raise SystemExit
-if A.init:
+resume_path = Path(A.out) / "latest.pt"
+resuming = A.resume_every and resume_path.is_file()
+if A.init and not resuming:
     ck = torch.load(A.init, map_location="cpu", weights_only=False)
     M.enc.load_state_dict(ck["enc"]); M.keep.load_state_dict(ck["keep"]); M.dec.load_state_dict(ck["dec"])
     if "rec" in ck:
         M.rec.load_state_dict(ck["rec"])
     log(f"continuing from {A.init} (step {ck['step']}, splits {ck['args'].get('train_splits')})")
+    del ck
 model = M
 if world > 1:
     M.rec.requires_grad_(False)  # unused without recycling
@@ -280,7 +290,21 @@ if world > 1:
 hist = []; t0 = time.time(); win = []
 M.train(); opt.zero_grad(set_to_none=True)
 total = len(TR); batch = world * A.accum; upd = math.ceil(total / batch)
-for index, active, step in batches(total, world, rank):
+start = 0
+signature = ddp_state.signature(A, TR) if A.resume_every else None
+tracker = None
+if A.wandb and rank == 0:
+    before_tracking = ddp_state.rng_state()
+    tracker = ddp_state.tracking(A, total, upd)
+    ddp_state.restore_rng(before_tracking)
+if resuming:
+    start, hist, win = ddp_state.load(resume_path, M, opt, signature, rank, world)
+    log(f"Resumed {resume_path} after {start // batch} optimizer updates, {start}/{total} rows")
+if world > 1:
+    dist.barrier(device_ids=[local])
+t0 = time.time()
+for index, active, step in batches(total, world, rank, start):
+    metrics = {}
     c, lab = TR[index]
     u = (step - 1) // batch
     f = min(1.0, (u + 1) / 50) * ((0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u / upd))) if A.lr_shape == "cosine"
@@ -302,10 +326,10 @@ for index, active, step in batches(total, world, rank):
     with torch.no_grad():                              # train-window KEEP quality at p>0.5 (chart: does it flatten?)
         q_ = kl.detach() > 0; t_ = y > 0
         tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
-    if active: win.append((float(lk), float(ld), len(e["input_ids"]), tp_, fp_, fn_, tn_))
+    if active: win.append((lk.detach().item(), ld.detach().item(), len(e["input_ids"]), tp_, fp_, fn_, tn_))
     if step % A.accum == 0 or step == total:
         torch.nn.utils.clip_grad_norm_(M.parameters(), 1.0); opt.step(); opt.zero_grad(set_to_none=True)
-    if step % 100 == 0 or A.smoke:
+    if step % 100 == 0 or A.smoke or step == total:
         if world > 1:
             gathered = [None] * world
             dist.all_gather_object(gathered, win)
@@ -316,17 +340,38 @@ for index, active, step in batches(total, world, rank):
         tp_, fp_, fn_, tn_ = w[:, 3].sum(), w[:, 4].sum(), w[:, 5].sum(), w[:, 6].sum()
         bal = 0.5 * (tp_ / max(1, tp_ + fn_) + tn_ / max(1, tn_ + fp_)); f1_ = 2 * tp_ / max(1, 2 * tp_ + fp_ + fn_)
         log(f"step {step}/{total} | keepL {w[:, 0].mean():.3f} decL {w[:, 1].mean():.3f} | train KEEP@0.5 bal-acc {bal:.3f} F1 {f1_:.3f} | len {w[:, 2].mean():.0f} | "
-            f"{(time.time() - t0) / step:.2f}s/step | peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB")
+            f"{(time.time() - t0) / (step - start):.2f}s/step | peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB")
+        if tracker is not None:
+            metrics = {"train/keep_loss": w[:, 0].mean(), "train/decision_loss": w[:, 1].mean(),
+                       "train/loss": w[:, :2].sum(axis=1).mean(), "train/keep_f1": f1_,
+                       "train/balanced_accuracy": bal, "train/mean_length": w[:, 2].mean(),
+                       "lr/encoder": A.lr * f, "lr/head": A.head_lr * f,
+                       "train/rows_per_second": (step - start) / (time.time() - t0),
+                       "gpu/rank0_peak_gib": torch.cuda.max_memory_allocated() / 2**30}
     evaluate_now = step % A.eval_every == 0 or step == total
     if evaluate_now and rank == 0:
         torch.save({"keep": M.keep.state_dict(), "dec": M.dec.state_dict(), "enc": M.enc.state_dict(), "rec": M.rec.state_dict(), "args": vars(A), "step": step},
                    os.path.join(A.out, "chopper.pt"))
         if not os.path.lexists(os.path.join(A.out, "reader.pt")):   # old name, for chains written before the rename
             os.symlink("chopper.pt", os.path.join(A.out, "reader.pt"))
-        hist.append({"step": step, **evaluate(step)})
+        scores = evaluate(step)
+        hist.append({"step": step, **scores})
+        metrics.update({f"val/{name}/{key}": value for name, result in scores.items()
+                        for key, value in result.items()})
         json.dump(hist, open(os.path.join(A.out, "evals.json"), "w"), indent=1)
+    ddp_state.log_metrics(tracker, u + 1, step, metrics)
     if evaluate_now and world > 1:
         dist.barrier(device_ids=[local])
+    if A.resume_every and (u + 1) % A.resume_every == 0 and step < total:
+        ddp_state.save(resume_path, M, opt, signature, step, u + 1, hist, win)
+        log(f"Saved {resume_path} after {u + 1} optimizer updates, {step}/{total} rows")
+        if A.stop_after_save:
+            if tracker is not None:
+                tracker.finish()
+            dist.destroy_process_group()
+            raise SystemExit
+if tracker is not None:
+    tracker.finish()
 log("MM TRAIN DONE")
 if world > 1:
     dist.destroy_process_group()

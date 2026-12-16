@@ -92,9 +92,20 @@ def command(stage, flat, base, run, smoke):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("variant", choices=["original", "pruned", "dropped"])
-    parser.add_argument("--smoke", action="store_true")
+    tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--smoke", action="store_true")
+    tests.add_argument(
+        "--resume-test",
+        action="store_true",
+        help="Restart after the first smoke update",
+    )
+    parser.add_argument(
+        "--wandb", action="store_true", help="Track each stage on rank zero"
+    )
     parser.add_argument("--root", type=Path, default=ROOT / "ddp_runs")
     args = parser.parse_args()
+    if args.resume_test:
+        args.smoke = True
     import torch
     from huggingface_hub import HfApi, snapshot_download
 
@@ -102,11 +113,18 @@ def main():
         parser.error("Expose exactly four BF16 CUDA GPUs using CUDA_VISIBLE_DEVICES")
     root = args.root.resolve()
     run = root / (args.variant + ("-smoke" if args.smoke else ""))
+    if args.resume_test:
+        run = root / (args.variant + "-resume-test")
+    manifest = run / "run.json"
     if args.variant == "original":
         repo, revision = "wiiiktor/chopper_demo", DATA_REV
     else:
         repo = "RockTheBoat/chopper_wikimulti_decontaminated_" + args.variant
-        revision = HfApi().dataset_info(repo).sha
+        revision = (
+            json.loads(manifest.read_text())["revision"]
+            if manifest.exists()
+            else HfApi().dataset_info(repo).sha
+        )
     base = root / "base" / BASE_REV
     snapshot_download(
         "jhu-clsp/mmBERT-base",
@@ -143,24 +161,42 @@ def main():
         torch=torch.__version__,
         smoke=args.smoke,
     )
-    manifest = run / "run.json"
     if manifest.exists() and json.loads(manifest.read_text()) != config:
         raise RuntimeError("Run settings changed. Choose a fresh --root.")
-    manifest.write_text(json.dumps(config, indent=2))
+    if not manifest.exists():
+        manifest.write_text(json.dumps(config, indent=2))
     os.environ.setdefault("USE_TF", "0")
     os.environ.setdefault("NCCL_P2P_LEVEL", "SYS")
     os.environ["PYTHONUNBUFFERED"] = "1"
     for stage in range(1, 2 if args.smoke else 4):
         folder = run / f"s{stage}"
         done = folder / "complete"
+        latest = folder / "latest.pt"
         if done.exists() and (folder / "chopper.pt").is_file():
+            latest.unlink(missing_ok=True)
+            print("Already completed", folder)
             continue
         cmd = command(stage, flat, base, run, args.smoke)
+        cmd.extend(["--resume-every", "1" if args.resume_test else "2000"])
+        if args.wandb:
+            cmd.append("--wandb")
+        if args.resume_test and not latest.exists():
+            subprocess.run([*cmd, "--stop-after-save"], check=True)
+            if not latest.is_file():
+                raise RuntimeError("Missing recovery state")
         print("Running", *cmd, flush=True)
         subprocess.run(cmd, check=True)
         if not (folder / "chopper.pt").is_file():
             raise RuntimeError("Missing checkpoint")
+        if args.resume_test:
+            history = json.loads((folder / "evals.json").read_text())
+            if [x["step"] for x in history] != [4, 7] or "Resumed " not in (
+                folder / "train.log"
+            ).read_text():
+                raise RuntimeError("Smoke run did not resume correctly")
+            print("Resume test passed")
         done.touch()
+        latest.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

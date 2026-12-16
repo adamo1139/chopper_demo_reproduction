@@ -10,8 +10,34 @@ export NCCL_P2P_LEVEL=SYS
 .venv/bin/python -u chains/train_ddp.py original
 ```
 
-The smoke test uses seven stage-one examples, evaluates after four and seven, and writes separate checkpoints. The full run starts from the pinned base. Replace `original` with `dropped` or `pruned` for the RockTheBoat datasets. The launcher records dataset revisions under `ddp_runs`. Rerunning skips successful stages and starts an interrupted stage from its beginning. Use a new `--root` for an independent repeat.
+The smoke test uses seven stage-one examples, evaluates after four and seven, and writes separate checkpoints. The full run starts from the pinned base. Replace `original` with `dropped` or `pruned` for the RockTheBoat datasets. The launcher records dataset revisions under `ddp_runs`. Rerunning skips successful stages and resumes an interrupted stage from its latest recovery file when available. Use a new `--root` for an independent repeat.
 
 Every rank loads the same shuffled pool. Each update uses one example per rank and no accumulation. As in the original recipe, the last incomplete batch contributes the sum of the remaining losses divided by four. Inactive ranks perform a zero-weight backward pass. Validation intervals and checkpoint step numbers count global examples. Rank zero evaluates and writes the unwrapped model. The learning rate schedule counts optimizer updates. Rank-specific dropout and distributed reduction can change results relative to sequential accumulation.
 
 The training code derives from upstream revision `0f7880fd82efdb219fff69ae5fb2d3008be16e71`. The chosen mmBERT revision is pinned for this experiment. The upstream training recipe did not specify its original model revision.
+
+## Recovery
+
+Rerun the same launcher command after an interruption. Every 2,000 optimizer updates within a stage (8,000 global examples), rank zero replaces `latest.pt` in the active stage directory using a temporary file on the same filesystem. Allow room for both copies during replacement. The launcher removes the recovery file after marking the stage complete. The original `chopper.pt` weight exports at validation boundaries are separate and remain available.
+
+The file stores the model, AdamW state, optimizer update count, consumed rows, validation history, and per-rank Python, NumPy, Torch and CUDA RNG states. The LR schedule is computed from the restored position. The trainer rebuilds the seeded shuffle and checks the row order, settings and world size. Before the first save, or for a run made with the old launcher, an interrupted stage restarts from its beginning.
+
+Run the GPU restart test in a separate directory under the same root. It saves after four examples, exits all ranks, relaunches them and checks that validation history covers four and seven examples. The launcher prints `Resume test passed` on success.
+
+```bash
+.venv/bin/python chains/check_resume.py
+.venv/bin/python -u chains/train_ddp.py original --resume-test
+```
+
+## Weights & Biases
+
+The setup script installs W&B. To update an existing environment and opt into tracking, run the following from the fork root.
+
+```bash
+uv pip install --python .venv/bin/python wandb==0.22.2 protobuf==6.33.6
+.venv/bin/wandb login
+export WANDB_PROJECT=chopper-reproduction
+.venv/bin/python -u chains/train_ddp.py original --wandb
+```
+
+Rank zero logs one run per stage grouped by variant. Set `WANDB_ENTITY` to select a team. Keep the same account, entity, project and stage directory when restarting online. The stage's `wandb-id` is reused and updates already logged are skipped during replay. W&B uses stage optimizer updates as the horizontal axis. Training metrics aggregate all ranks every 100 examples, with validation metrics split by dataset. Checkpoints stay local.
