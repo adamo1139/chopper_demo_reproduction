@@ -68,3 +68,16 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python -u chains/train_ddp.py original --gpus 1
 ```
 
 The benchmark performs 20 warmup examples and times the next 200 examples. Full training writes to `ddp_runs/original-single` and uses the same 2,000-update recovery interval. Single-GPU and four-GPU runs use independent recovery files and W&B IDs.
+
+## Choose a batch size
+
+Set `--microbatch` for examples per GPU per forward pass and `--accum` for backward passes per optimizer step. Global batch is GPUs × microbatch × accumulation. These three settings use the same examples in each update.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+for mb in 1 2 4; do
+    python -u chains/train_ddp.py original --gpus 1 --microbatch "$mb" --accum "$((4 / mb))" --benchmark 50
+done
+```
+
+Omit `--benchmark 50` for training. Each nondefault batch configuration gets an independent run directory. Larger microbatches pad to the longest sequence within each local batch. Padding is masked out of attention and metrics. Losses are computed per example and divided by the nominal batch size even on short final batches. No length sorting is applied. On one GPU, `--fast` vectorizes token labeling and skips activation recomputation up to 4,096 padded tokens per forward pass.

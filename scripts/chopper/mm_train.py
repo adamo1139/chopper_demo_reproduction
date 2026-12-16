@@ -19,6 +19,7 @@ from ddp_rows import batches
 from pathlib import Path
 import ddp_state
 import ddp_fast
+import microbatch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModel
@@ -53,19 +54,20 @@ ap.add_argument("--wandb", action="store_true")
 ap.add_argument("--resume-every", type=int, default=0, help="DDP optimizer updates per rolling save")
 ap.add_argument("--stop-after-save", action="store_true", help=argparse.SUPPRESS)
 ap.add_argument("--compile", action="store_true")
+ap.add_argument("--microbatch",type=int,default=1)
 ap.add_argument("--fast", action="store_true")
 ap.add_argument("--benchmark", type=int, default=0)
 A = ap.parse_args()
 world = int(os.environ.get("WORLD_SIZE", "1"))
 rank = int(os.environ.get("RANK", "0"))
-if A.fast and world != 4:
-    ap.error("--fast requires four GPUs")
-if (A.resume_every or A.wandb or A.benchmark) and world * A.accum != 4:
-    ap.error("Launcher requires four examples per update")
+if min(A.microbatch, A.accum, A.eval_every) < 1:
+    ap.error("Expected positive batch sizes and evaluation interval")
+if A.microbatch > 1 and A.recycle:
+    ap.error("Recycling is a single-example experiment")
 A.world_size = world
 if world > 1:
-    if world != 4 or A.accum != 1 or A.eval_only or A.recycle or A.eval_every % world:
-        ap.error("DDP requires 4 ranks, --accum 1, evaluation every multiple of four rows, no recycling or eval-only")
+    if world != 4 or A.eval_only or A.recycle or (A.fast and A.accum != 1):
+        ap.error("DDP requires 4 ranks, no recycling or eval-only, and accum 1 for fast mode")
     local = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local)
     dist.init_process_group("nccl", timeout=timedelta(minutes=60))
@@ -120,7 +122,10 @@ class Chopper(nn.Module):
         self.rec = nn.Linear(1, H)                     # recycling: first-pass KEEP probability -> hidden-size offset, starts at zero
         nn.init.zeros_(self.rec.weight); nn.init.zeros_(self.rec.bias)
 
-    def forward(self, ids, both=False):
+    def forward(self, ids, both=False, mask=None):
+        if mask is not None:
+            h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state.float()
+            return self.keep(h).squeeze(-1), self.dec(h[:, 0])
         if WIN:
             return self.win_forward(ids, both)
         if not A.recycle:
@@ -175,6 +180,7 @@ class Chopper(nn.Module):
 
 _cfg = __import__("transformers").AutoConfig.from_pretrained(A.base)
 WIN = (_cfg.max_position_embeddings - 2) if _cfg.max_position_embeddings <= 1024 else 0
+if WIN and A.microbatch > 1: ap.error("Windowed encoders require microbatch 1")
 M = Chopper().to(dev)
 if (world > 1 or A.resume_every or A.benchmark) and _cfg.model_type == "modernbert":
     M.enc.config.reference_compile = A.compile
@@ -301,10 +307,10 @@ if world > 1:
     if A.fast and "enc.embeddings.tok_embeddings.weight" not in model.parameters_to_ignore:
         raise RuntimeError("Embedding exclusion unsupported by this DDP build")
     torch.manual_seed(A.seed + rank)
-    log(f"DDP ranks={world}, microbatch=1, accumulation=1, global batch={world}")
+log(f"GPUs={world}, microbatch={A.microbatch}, accumulation={A.accum}, global batch={world*A.microbatch*A.accum}")
 hist = []; t0 = time.time(); win = []
 M.train(); opt.zero_grad(set_to_none=True)
-total = len(TR); batch = world * A.accum; upd = math.ceil(total / batch)
+total = len(TR); stride = world * A.microbatch; batch = stride * A.accum; upd = math.ceil(total / batch)
 if A.benchmark and (A.benchmark + 5) * batch >= total:
     ap.error("Benchmark exceeds the available training rows")
 start = 0
@@ -320,11 +326,11 @@ if resuming:
 if world > 1:
     dist.barrier(device_ids=[local])
 t0 = time.time()
-for index, active, step in batches(total, world, rank, start):
+for index, active, step in batches(total, world, rank, start, A.microbatch):
     metrics = {}
     c, lab = TR[index]
     u = (step - 1) // batch
-    if A.benchmark and step == 5 * batch + world:
+    if A.benchmark and step == 5 * batch + stride:
         torch.cuda.synchronize()
         if world > 1: dist.barrier(device_ids=[local])
         bench_start = time.perf_counter()
@@ -332,8 +338,12 @@ for index, active, step in batches(total, world, rank, start):
     f = min(1.0, (u + 1) / 50) * ((0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u / upd))) if A.lr_shape == "cosine"
                                   else min(1.0, max(0.05, (upd - u) / max(1, A.anneal * upd))))
     opt.param_groups[0]["lr"] = A.lr * f; opt.param_groups[1]["lr"] = A.head_lr * f
-    s, e, y, dec, hw = encode(c, lab); y = y.to(dev); hw = 1 + (A.hop_w - 1) * hw.to(dev)
-    ids = torch.tensor([e["input_ids"]], device=dev)
+    if A.microbatch > 1:
+        rows = [encode(*row) for row in TR[index:index + A.microbatch]]
+        ids, mask, y, dec, hw = microbatch.collate(rows, tk.pad_token_id, dev)
+    else:
+        s, e, y, dec, hw = encode(c, lab); y = y.to(dev); hw = 1 + (A.hop_w - 1) * hw.to(dev)
+        ids = torch.tensor([e["input_ids"]], device=dev)
     if A.fast:
         # Keep the low-memory path for long sequences on 24 GiB cards.
         checkpoint = ids.numel() > 4096
@@ -342,32 +352,43 @@ for index, active, step in batches(total, world, rank, start):
                 M.enc.gradient_checkpointing_enable()
             else:
                 M.enc.gradient_checkpointing_disable()
-        shared = ddp_fast.shared_ids(ids, A.max_len, world)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        kl, dl, k1 = model(ids, both=True)
-    kl, dl = kl.float(), dl.float()
+        if world > 1:
+            shared = ddp_fast.shared_ids(ids, A.max_len * A.microbatch, world)
+    if A.microbatch > 1:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            kl, dl = model(ids, mask=mask)
+        lk, ld = microbatch.losses(kl, dl, mask, y, dec, hw, A.keep_w, A.hop_w)
+        loss = (lk + ld).sum() / (A.microbatch * A.accum)
+    else:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            kl, dl, k1 = model(ids, both=True)
+        kl, dl = kl.float(), dl.float()
 
-    def keep_loss(kx):
-        b = F.binary_cross_entropy_with_logits(kx.float(), y, reduction="none")
-        return A.keep_w * (b * hw)[y > 0].sum() / hw[y > 0].sum() + (1 - A.keep_w) * b[y == 0].mean() if (y > 0).any() else b.mean()
-    lk = keep_loss(kl) + (A.rec_w1 * keep_loss(k1) if k1 is not None else 0)
-    ld = F.cross_entropy(dl.unsqueeze(0), torch.tensor([dec], device=dev), weight=W)
-    # DDP averages across all four ranks, including a short final batch.
-    loss = (lk + ld) / A.accum
+        def keep_loss(kx):
+            b = F.binary_cross_entropy_with_logits(kx.float(), y, reduction="none")
+            return A.keep_w * (b * hw)[y > 0].sum() / hw[y > 0].sum() + (1 - A.keep_w) * b[y == 0].mean() if (y > 0).any() else b.mean()
+        lk = keep_loss(kl) + (A.rec_w1 * keep_loss(k1) if k1 is not None else 0)
+        ld = F.cross_entropy(dl.unsqueeze(0), torch.tensor([dec], device=dev), weight=W)
+        # DDP averages across all four ranks, including a short final batch.
+        loss = (lk + ld) / A.accum
     (loss if active else loss * 0).backward()
-    if A.fast:
+    if A.fast and world > 1:
         verify = bool(A.benchmark or A.smoke) and u == 0
         ddp_fast.reduce_rows(embedding.grad, shared, world, verify=verify)
         if verify:
             log(f"Embedding reduction check passed, {shared.numel()} of {embedding.size(0)} rows")
-    with torch.no_grad():                              # train-window KEEP quality at p>0.5 (chart: does it flatten?)
-        q_ = kl.detach() > 0; t_ = y > 0
-        tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
-    if active: win.append((lk.detach().item(), ld.detach().item(), len(e["input_ids"]), tp_, fp_, fn_, tn_))
+    if A.microbatch > 1:
+        if active:
+            win.extend(microbatch.statistics(kl, mask, y, lk, ld))
+    else:
+        with torch.no_grad():                              # train-window KEEP quality at p>0.5 (chart: does it flatten?)
+            q_ = kl.detach() > 0; t_ = y > 0
+            tp_, fp_, fn_ = int((q_ & t_).sum()), int((q_ & ~t_).sum()), int((~q_ & t_).sum()); tn_ = int(len(y)) - tp_ - fp_ - fn_
+        if active: win.append((lk.detach().item(), ld.detach().item(), len(e["input_ids"]), tp_, fp_, fn_, tn_))
     update_done = step % batch == 0 or step == total
     if update_done:
         torch.nn.utils.clip_grad_norm_(M.parameters(), 1.0); opt.step(); opt.zero_grad(set_to_none=True)
-    if step % 100 == 0 or (A.smoke and update_done) or step == total:
+    if update_done and (step // 100 > (u * batch) // 100 or A.smoke or step == total):
         if world > 1:
             gathered = [None] * world
             dist.all_gather_object(gathered, win)
@@ -378,7 +399,7 @@ for index, active, step in batches(total, world, rank, start):
         tp_, fp_, fn_, tn_ = w[:, 3].sum(), w[:, 4].sum(), w[:, 5].sum(), w[:, 6].sum()
         bal = 0.5 * (tp_ / max(1, tp_ + fn_) + tn_ / max(1, tn_ + fp_)); f1_ = 2 * tp_ / max(1, 2 * tp_ + fp_ + fn_)
         log(f"step {step}/{total} | keepL {w[:, 0].mean():.3f} decL {w[:, 1].mean():.3f} | train KEEP@0.5 bal-acc {bal:.3f} F1 {f1_:.3f} | len {w[:, 2].mean():.0f} | "
-            f"{(time.time() - t0) / (step - start):.2f}s/step | peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB")
+            f"{(time.time() - t0) / (step - start):.3f}s/example | peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB")
         if tracker is not None:
             metrics = {"train/keep_loss": w[:, 0].mean(), "train/decision_loss": w[:, 1].mean(),
                        "train/loss": w[:, :2].sum(axis=1).mean(), "train/keep_f1": f1_,
@@ -393,12 +414,12 @@ for index, active, step in batches(total, world, rank, start):
             summary = torch.tensor([elapsed, torch.cuda.max_memory_allocated() / 2**30], device=dev)
             if world > 1: dist.all_reduce(summary, op=dist.ReduceOp.MAX)
             elapsed, peak = summary.tolist()
-            log(f"BENCH gpus={world} accum={A.accum} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
+            log(f"BENCH gpus={world} microbatch={A.microbatch} accum={A.accum} fast={A.fast} compile={A.compile} updates={A.benchmark} {elapsed/A.benchmark:.3f}s/update "
                 f"{batch*A.benchmark/elapsed:.2f} rows/s peak={peak:.2f} GiB")
             if world > 1: dist.destroy_process_group()
             raise SystemExit
         continue
-    evaluate_now = step % A.eval_every == 0 or step == total
+    evaluate_now = update_done and (step // A.eval_every > (u * batch) // A.eval_every or step == total)
     if evaluate_now and rank == 0:
         torch.save({"keep": M.keep.state_dict(), "dec": M.dec.state_dict(), "enc": M.enc.state_dict(), "rec": M.rec.state_dict(), "args": vars(A), "step": step},
                    os.path.join(A.out, "chopper.pt"))

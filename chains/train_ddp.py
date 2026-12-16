@@ -1,4 +1,4 @@
-"""Run the three universal Chopper stages on one or four GPUs with four examples per update."""
+"""Run the three universal Chopper stages on one or four GPUs with configurable batching."""
 
 import argparse
 import json
@@ -59,7 +59,9 @@ def files():
             yield f"{folder}/{prefix}_{split}.jsonl"
 
 
-def command(stage, flat, base, run, smoke, gpus=4):
+def command(stage, flat, base, run, smoke, gpus=4, microbatch=1, accum=None):
+    accum = accum if accum is not None else max(1, 4 // (gpus * microbatch))
+    batch = gpus * microbatch * accum
     splits, val, interval, extra = STAGES[stage - 1]
     cmd = [
         sys.executable,
@@ -78,15 +80,17 @@ def command(stage, flat, base, run, smoke, gpus=4):
         "--val-split",
         val,
         "--accum",
-        str(4 // gpus),
+        str(accum),
+        "--microbatch",
+        str(microbatch),
         "--eval-every",
-        str(4 if smoke else interval),
+        str(batch if smoke else interval),
         *extra,
     ]
     if stage > 1:
         cmd.extend(["--init", str(run / f"s{stage - 1}" / "chopper.pt")])
     if smoke:
-        cmd.extend(["--smoke", "7"])
+        cmd.extend(["--smoke", str(max(2, 2 * batch - 1))])
     return cmd
 
 
@@ -121,9 +125,22 @@ def main():
         help="Enable ModernBERT compiled embeddings and MLPs",
     )
     parser.add_argument("--gpus", type=int, choices=(1, 4), default=4)
+    parser.add_argument(
+        "--microbatch", type=int, default=1, help="Examples per GPU per forward pass"
+    )
+    parser.add_argument(
+        "--accum",
+        type=int,
+        help="Gradient accumulation steps, defaults to global batch four when possible",
+    )
     args = parser.parse_args()
-    if args.gpus == 1 and args.fast:
-        parser.error("--fast uses distributed reductions and requires four GPUs")
+    if args.microbatch < 1 or (args.accum is not None and args.accum < 1):
+        parser.error("Batch sizes and accumulation must be positive")
+    if args.accum is None:
+        args.accum = max(1, 4 // (args.gpus * args.microbatch))
+    batch = args.gpus * args.microbatch * args.accum
+    if args.gpus > 1 and args.fast and args.accum != 1:
+        parser.error("Active-row DDP reduction requires --accum 1")
     if args.gpus == 1:
         for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
             os.environ.pop(key, None)
@@ -145,6 +162,11 @@ def main():
     run = root / (
         args.variant
         + ("-single" if args.gpus == 1 else "")
+        + (
+            f"-mb{args.microbatch}-a{args.accum}"
+            if args.microbatch != 1 or batch != 4
+            else ""
+        )
         + suffix
         + ("-fast" if args.fast else "")
         + ("-compiled" if args.compile else "")
@@ -208,6 +230,8 @@ def main():
         torch=torch.__version__,
         smoke=args.smoke,
     )
+    if args.microbatch != 1 or batch != 4:
+        config.update(microbatch=args.microbatch, accum=args.accum)
     if args.compile:
         config["compile"] = True
     if args.fast:
@@ -227,7 +251,9 @@ def main():
             latest.unlink(missing_ok=True)
             print("Already completed", folder)
             continue
-        cmd = command(stage, flat, base, run, args.smoke, args.gpus)
+        cmd = command(
+            stage, flat, base, run, args.smoke, args.gpus, args.microbatch, args.accum
+        )
         if args.compile:
             cmd.append("--compile")
         if args.fast:
@@ -248,9 +274,10 @@ def main():
             raise RuntimeError("Missing checkpoint")
         if args.resume_test:
             history = json.loads((folder / "evals.json").read_text())
-            if [x["step"] for x in history] != [4, 7] or "Resumed " not in (
-                folder / "train.log"
-            ).read_text():
+            if [x["step"] for x in history] != [
+                batch,
+                max(2, 2 * batch - 1),
+            ] or "Resumed " not in (folder / "train.log").read_text():
                 raise RuntimeError("Smoke run did not resume correctly")
             print("Resume test passed")
         done.touch()

@@ -51,6 +51,8 @@ def signature(args, rows):
     }
     # Preserve compatibility with original dense-reduction recovery files.
     settings.pop("benchmark", None)
+    if settings.get("microbatch") == 1:
+        settings.pop("microbatch")
     if not settings.get("compile"):
         settings.pop("compile", None)
     if not settings.get("fast"):
@@ -100,7 +102,10 @@ def load(path, model, optimizer, signature, rank, world):
         or len(state["ranks"]) != world
         or not 0 < start < signature["rows"]
         or start
-        != state["update"] * world * signature.get("settings", {}).get("accum", 1)
+        != state["update"]
+        * world
+        * signature.get("settings", {}).get("accum", 1)
+        * signature.get("settings", {}).get("microbatch", 1)
     ):
         raise ValueError(f"Incompatible training state in {path}")
     model.load_state_dict(state["model"])
@@ -130,7 +135,10 @@ def tracking(args, total, updates):
             "stage": folder.name,
             "rows": total,
             "updates": updates,
-            "global_batch": args.world_size * args.accum,
+            "global_batch": args.world_size
+            * args.accum
+            * getattr(args, "microbatch", 1),
+            "microbatch": getattr(args, "microbatch", 1),
             "accum": args.accum,
             "seed": args.seed,
             "lr": args.lr,
