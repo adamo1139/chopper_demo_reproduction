@@ -183,3 +183,25 @@ The script checks each completed single-GPU packed run, loads the exported
 safetensors through the bundled Chopper loader and compares the weights.
 It stages one temporary model at a time under `ddp_runs`. Omitting `--upload`
 runs the local checks only. Repeat the command when another stage 3 completes.
+
+### Parallel Wikipedia evaluation
+
+Run `bash chains/eval_wiki.sh` on rigga. The default devices are 0–5 and 7.
+To select six GPUs and two models use
+`bash chains/eval_wiki.sh --gpus 0,1,2,3,4,5 --models original pruned`.
+The launcher installs PyArrow if missing. It reads the audit's cached test parquet files
+from `/media/nvme_2tb/chopper/data/WikipediaRerankingMultilingual` (override with `--data`).
+It downloads one published model at a time, records its revision, and distributes 240
+batches of 100 queries across all selected GPUs. Repeat the command to resume.
+
+This is a local reproduction using the bundled Chopper reranker, the dataset's
+top_ranked order and a 900-character window. No results are submitted to MTEB.
+Each query has one positive among nine candidates, so AP@1000 equals reciprocal
+rank. Equal scores use descending document ID. The overall mean gives equal
+weight to all 16 languages because each has 1,500 questions.
+
+Under `ddp_runs/wiki/<model>/<revision>/<fingerprint>/`, see `summary.json` for
+MAP@1000, NDCG@10 and top-1 accuracy, and `predictions.jsonl` for individual scores.
+Flagged means reviewed semantic question or passage overlap with the original
+training set. All models use the same groups. To regenerate the flags, run
+`python chains/wiki_flags.py /path/to/exploratory_contamination_check/docs/wikipedia`.
