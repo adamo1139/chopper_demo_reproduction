@@ -170,3 +170,16 @@ python chains/build_keep_flagged.py --source "$AUDIT/data/chopper_archive/datase
     --stats "$AUDIT/docs/pruning/stats.json" --output /tmp/keep_flagged.json.gz
 cmp /tmp/keep_flagged.json.gz scripts/chopper/keep_flagged.json.gz
 ```
+
+### Export stage 3 to Hugging Face
+
+Run `python -u chains/publish_models.py --upload` in the training venv with a Hub token
+that can create models under RockTheBoat. Repositories are private by default.
+Add `--public` to create public repositories. Existing visibility is preserved.
+Pass variant names before the flags to limit the export, for example
+`python -u chains/publish_models.py keep-flagged --upload`.
+
+The script checks each completed single-GPU packed run, loads the exported
+safetensors through the bundled Chopper loader and compares the weights.
+It stages one temporary model at a time under `ddp_runs`. Omitting `--upload`
+runs the local checks only. Repeat the command when another stage 3 completes.
