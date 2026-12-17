@@ -153,16 +153,41 @@ def exclusion_digest():
     ).hexdigest()
 
 
+KEEP_MASK = PLAN.with_name("keep_flagged.json.gz")
+
+
+@lru_cache(maxsize=1)
+def matched_edits():
+    with gzip.open(KEEP_MASK, "rt") as stream:
+        data = json.load(stream)
+    if data["exclusions"] != exclusion_digest() or set(data["edits"]) != set(frozen()):
+        raise ValueError("Wrong row selection for the passage mask")
+    return {
+        name: {int(i): removed for i, removed in entries.items()}
+        for name, entries in data["edits"].items()
+    }
+
+
+def matched_plan(name):
+    omitted = unflagged_exclusions()[name]
+    edits = matched_edits()[name]
+    n = len(frozen()[name]["plan"])
+    if (
+        set(edits) & omitted
+        or (set(edits) | omitted) & targets()[name].keys()
+        or any(i < 0 or i >= n for i in edits)
+    ):
+        raise ValueError("Invalid high-overlap plan")
+    return [None if i in omitted else edits.get(i, []) for i in range(n)]
+
+
 def control_rows(rows, ctx_path, qw_path, variant):
     split = frozen()[ctx_path.name]
     if digest(ctx_path) != split["ctx"] or digest(qw_path) != split["qw"]:
         raise ValueError("Filtering requires the pinned original JSONL files")
     plan = split["plan"]
     if variant == "keep-flagged":
-        if len(rows) != len(plan):
-            raise ValueError("Unexpected original row count")
-        omitted = unflagged_exclusions()[ctx_path.name]
-        return [row for i, row in enumerate(rows) if i not in omitted]
+        return apply(rows, matched_plan(ctx_path.name))
     if variant in ("pruned", "dropped"):
         plan = [[] for _ in plan]
         for i, removed in targets().get(ctx_path.name, {}).items():

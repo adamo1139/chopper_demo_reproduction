@@ -182,6 +182,7 @@ def main():
         suffix = "-bench" if args.fast else "-bench-base"
     run = root / (
         args.variant
+        + ("-matched" if args.variant == "keep-flagged" else "")
         + ("-single" if args.gpus == 1 else "")
         + (
             f"-mb{args.microbatch}-a{args.accum}"
@@ -269,6 +270,9 @@ def main():
         elif args.variant == "keep-flagged":
             config["control_seed"] = random_control.KEEP_FLAGGED_SEED
             config["exclusion_sha256"] = random_control.exclusion_digest()
+            config["passage_mask_sha256"] = random_control.digest(
+                random_control.KEEP_MASK
+            )
     if args.microbatch != 1 or batch != 4:
         config.update(microbatch=args.microbatch, accum=args.accum)
     if opts:

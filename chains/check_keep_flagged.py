@@ -35,16 +35,36 @@ def check(source):
             stats.update(
                 flagged=len(flags), unflagged=len(kept - flags), total=len(kept)
             )
+            plan = rc.matched_plan(name)
+            assert all(plan[i] == [] for i in flags)
+            assert {i for i, action in enumerate(plan) if action is None} == omitted[
+                name
+            ]
+            stats["removed"] += sum(len(action) for action in plan if action)
+            stats["edited"] += sum(bool(action) for action in plan)
             if source:
                 ctx = source / names[name]
                 qw = ctx.with_name(name.replace("ctx_", "qw_"))
-                # Identity check on lightweight row markers through the trainer filter.
-                assert rc.control_rows(
-                    list(range(n)), ctx, qw, "keep-flagged"
-                ) == sorted(kept)
-                stats["passages"] += sum(
-                    len(c["passages"]) for i, c in enumerate(rc.read(ctx)) if i in kept
-                )
+                labels = {rc.key(l): l for l in rc.read(qw)}
+                rows = [(c, labels.pop(rc.key(c))) for c in rc.read(ctx)]
+                assert not labels
+                selected = rc.control_rows(rows, ctx, qw, "keep-flagged")
+                for i, (c, l) in zip(sorted(kept), selected, strict=True):
+                    old, label = rows[i]
+                    if i in flags:
+                        assert c is old and l is label
+                    assert rc.key(old) == rc.key(c) == rc.key(l)
+                    assert len(c["passages"]) == len(old["passages"]) - len(plan[i])
+                    for (k, a, b), (j, x, y) in zip(
+                        l["spans"], label["spans"], strict=True
+                    ):
+                        assert (a, b) == (x, y) and c["passages"][k] is old["passages"][
+                            j
+                        ]
+                    stats["passages"] += len(c["passages"])
+                del rows, selected
+        if source:
+            assert stats["passages"] == [616189, 787770, 1181471][stage - 1]
         assert stats["total"] == [42338, 51385, 86852][stage - 1]
         stats["updates"] = math.ceil(stats["total"] / 4)
         print(stage, dict(stats), flush=True)
@@ -55,6 +75,7 @@ def check(source):
         totals["total"],
         totals["updates"],
     ) == (107928, 72647, 180575, 45145)
+    assert totals["removed"] == 185428
     print("Total", dict(totals), rc.exclusion_digest())
 
 

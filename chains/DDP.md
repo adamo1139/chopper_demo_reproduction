@@ -152,12 +152,21 @@ bash chains/run_variant.sh keep-flagged 6
 
 This fifth run keeps all 107,928 original training rows flagged by the frozen audit, including every passage and label. It excludes 31,002 unflagged rows. The remaining 72,647 unflagged rows are sampled without replacement within stages by deterministic SHA-256 ordering with seed 20261218. Rows stay in source order before the normal training shuffle. The flagged share is 59.77%, the maximum at this size without duplication. Unflagged rows can still contain undetected overlap.
 
-| Stage | Flagged | Unflagged | Total | Updates |
-|---|---:|---:|---:|---:|
-| 1 | 36,337 | 6,001 | 42,338 | 10,585 |
-| 2 | 20,027 | 31,358 | 51,385 | 12,847 |
-| 3 | 51,564 | 35,288 | 86,852 | 21,713 |
+To match the pruned passage counts as well, the control removes 185,428 randomly sampled negative passages from 59,430 retained unflagged rows. The sampler excludes KEEP spans and annotated support, reserves at least one passage per row and draws without replacement within each stage. All flagged rows stay intact. The launcher writes to a separate `keep-flagged-matched` run directory.
 
-The pruned and random variants have the same stage sizes and update counts. Keeping whole rows gives this control 2,770,858 passage occurrences versus 2,585,430 in each of those variants. Six splits already contain more flagged rows than their pruned totals. The within-stage source mix therefore differs. As in the original run, the one flagged TriviaQA row with non-finite answerability remains intact and the trainer treats it as SEARCH.
+| Stage | Flagged | Unflagged | Total rows | Negatives removed | Remaining passages | Updates |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 36,337 | 6,001 | 42,338 | 61,219 | 616,189 | 10,585 |
+| 2 | 20,027 | 31,358 | 51,385 | 34,390 | 787,770 | 12,847 |
+| 3 | 51,564 | 35,288 | 86,852 | 89,819 | 1,181,471 | 21,713 |
+| **Total** | **107,928** | **72,647** | **180,575** | **185,428** | **2,585,430** | **45,145** |
 
-Run `python chains/check_keep_flagged.py` to check the selection. Add `--source PATH` pointing to the pinned original dataset directory to verify source hashes and count passages.
+The pruned and random variants have the same row, passage and optimizer update counts in each stage. Their per-row passage distribution and token counts can differ. Six splits already contain more flagged rows than their pruned totals. The within-stage source mix therefore differs. As in the original run, the one flagged TriviaQA row with non-finite answerability remains intact and the trainer treats it as SEARCH.
+
+Run `python chains/check_keep_flagged.py` to check the selection. Add `--source PATH` pointing to the pinned original dataset directory to verify source hashes, retained row identities, passage totals and KEEP offsets. To reproduce the mask in a separate file using Python 3.11, set AUDIT to the audit checkout and run
+
+```bash
+python chains/build_keep_flagged.py --source "$AUDIT/data/chopper_archive/dataset" \
+    --stats "$AUDIT/docs/pruning/stats.json" --output /tmp/keep_flagged.json.gz
+cmp /tmp/keep_flagged.json.gz scripts/chopper/keep_flagged.json.gz
+```
