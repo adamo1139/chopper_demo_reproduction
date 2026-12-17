@@ -2,9 +2,9 @@
 # Run one independent arm from the pinned original cache, with the same settings.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-variant=${1:?Usage: bash chains/run_variant.sh original|dropped|pruned|random GPU}
+variant=${1:?Usage: bash chains/run_variant.sh original|dropped|pruned|random|keep-flagged GPU}
 gpu=${2:?Specify one physical GPU index}
-case "$variant" in original|dropped|pruned|random) ;; *) exit 2 ;; esac
+case "$variant" in original|dropped|pruned|random|keep-flagged) ;; *) exit 2 ;; esac
 [[ "$gpu" =~ ^[0-9]+$ ]] || exit 2
 mkdir -p ddp_runs/tmp
 export TMPDIR="$PWD/ddp_runs/tmp"

@@ -13,6 +13,7 @@ import shutil
 
 PLAN = Path(__file__).with_name("random_control.json.gz")
 SEED = 20261217
+KEEP_FLAGGED_SEED = 20261218
 
 
 def digest(path):
@@ -101,11 +102,67 @@ def targets():
     return result
 
 
+def stage(name):
+    if name in {
+        "ctx_train.jsonl",
+        "ctx_train2.jsonl",
+        "ctx_train3.jsonl",
+        "ctx_wtrain.jsonl",
+    }:
+        return 1
+    if name == "ctx_rrfull.jsonl":
+        return 2
+    return 3
+
+
+@lru_cache(maxsize=1)
+def unflagged_exclusions():
+    """Randomly remove only unflagged rows to meet each pruned stage size."""
+    by_stage = defaultdict(list)
+    quotas = Counter()
+    excluded = {name: set() for name in frozen()}
+    for name, split in frozen().items():
+        n = len(split["plan"])
+        flags = targets().get(name, {})
+        if any(i < 0 or i >= n for i in flags):
+            raise ValueError(f"Bad source coordinates in {name}")
+        group = stage(name)
+        quotas[group] += sum(action is None for action in flags.values())
+        by_stage[group].extend((name, i) for i in range(n) if i not in flags)
+    for group, candidates in by_stage.items():
+        # Hash ordering is independent of file iteration order and Python RNG versions.
+        def score(item):
+            name, index = item
+            return hashlib.sha256(
+                f"{KEEP_FLAGGED_SEED}/{group}/{name}/{index + 1}".encode()
+            ).digest()
+
+        if quotas[group] > len(candidates):
+            raise ValueError(f"Too many flagged rows in stage {group}")
+        for name, i in sorted(candidates, key=score)[: quotas[group]]:
+            excluded[name].add(i)
+    return excluded
+
+
+def exclusion_digest():
+    return hashlib.sha256(
+        json.dumps(
+            {name: sorted(items) for name, items in unflagged_exclusions().items()},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+
 def control_rows(rows, ctx_path, qw_path, variant):
     split = frozen()[ctx_path.name]
     if digest(ctx_path) != split["ctx"] or digest(qw_path) != split["qw"]:
         raise ValueError("Filtering requires the pinned original JSONL files")
     plan = split["plan"]
+    if variant == "keep-flagged":
+        if len(rows) != len(plan):
+            raise ValueError("Unexpected original row count")
+        omitted = unflagged_exclusions()[ctx_path.name]
+        return [row for i, row in enumerate(rows) if i not in omitted]
     if variant in ("pruned", "dropped"):
         plan = [[] for _ in plan]
         for i, removed in targets().get(ctx_path.name, {}).items():

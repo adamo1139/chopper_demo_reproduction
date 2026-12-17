@@ -59,7 +59,7 @@ ap.add_argument("--fast", action="store_true")
 ap.add_argument("--benchmark", type=int, default=0)
 import perf_options
 perf_options.add_options(ap)
-ap.add_argument("--filter-variant", choices=("dropped","pruned","random"))
+ap.add_argument("--filter-variant", choices=("dropped","pruned","random","keep-flagged"))
 A = ap.parse_args()
 vectorize = A.fast or A.vectorize_labels
 checkpoint_limit = A.checkpoint_above if A.checkpoint_above is not None else (4096 if A.fast else 0)

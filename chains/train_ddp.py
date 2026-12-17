@@ -96,7 +96,9 @@ def command(stage, flat, base, run, smoke, gpus=4, microbatch=1, accum=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=["original", "pruned", "dropped", "random"])
+    parser.add_argument(
+        "variant", choices=["original", "pruned", "dropped", "random", "keep-flagged"]
+    )
     tests = parser.add_mutually_exclusive_group()
     tests.add_argument("--smoke", action="store_true")
     tests.add_argument(
@@ -143,7 +145,7 @@ def main():
         help="Apply frozen filters to the original cache instead of downloading filtered splits",
     )
     args = parser.parse_args()
-    overlay = args.variant == "random" or (
+    overlay = args.variant in ("random", "keep-flagged") or (
         args.from_original and args.variant in ("dropped", "pruned")
     )
     if args.profile and (args.gpus != 1 or not args.benchmark):
@@ -264,6 +266,9 @@ def main():
         )
         if args.variant == "random":
             config["control_seed"] = random_control.SEED
+        elif args.variant == "keep-flagged":
+            config["control_seed"] = random_control.KEEP_FLAGGED_SEED
+            config["exclusion_sha256"] = random_control.exclusion_digest()
     if args.microbatch != 1 or batch != 4:
         config.update(microbatch=args.microbatch, accum=args.accum)
     if opts:
